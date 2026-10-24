@@ -174,11 +174,19 @@ npm_install() {
 
 # 原生模块检查：better-sqlite3 保存登录与权限数据，必须可用。
 # wrtc 的平台二进制缺失时服务会自动降级为无 WebRTC，不阻断启动。
-if ! (cd "$DIR/robot-server" && node -e "const Database = require('better-sqlite3'); new Database(':memory:');" >/dev/null 2>&1); then
-    echo "错误: better-sqlite3 原生模块无法加载（常见于 node_modules 从其他架构的机器拷贝而来）"
-    echo "请在本机重新编译:"
-    echo "  cd $DIR/robot-server && npm rebuild better-sqlite3 --build-from-source"
-    exit 1
+# node_modules 可能来自其他架构或 Node ABI 的机器，先在本机重编，成功后继续。
+better_sqlite_ok() {
+    (cd "$DIR/robot-server" && node -e "const Database = require('better-sqlite3'); new Database(':memory:');" >/dev/null 2>&1)
+}
+if ! better_sqlite_ok; then
+    echo "better-sqlite3 原生模块与当前平台不匹配，正在本机重编（首次约需数分钟）..."
+    (cd "$DIR/robot-server" && npm rebuild better-sqlite3 --build-from-source) || true
+    if ! better_sqlite_ok; then
+        echo "错误: better-sqlite3 重编失败，请确认已安装编译工具链:"
+        echo "  sudo apt install -y build-essential python3"
+        echo "  cd $DIR/robot-server && npm rebuild better-sqlite3 --build-from-source"
+        exit 1
+    fi
 fi
 
 # node_modules 从其他机器拷贝过来时常丢失 .bin 软链接和执行位，先在本地修复，避免无谓联网安装。

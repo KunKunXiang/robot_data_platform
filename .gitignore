@@ -1,6 +1,8 @@
-# 依赖缓存（studio/node_modules 体积过大，启动脚本可自动安装）
-**/node_modules/.vite/
-studio/node_modules/
+# 依赖目录（各机器 npm install 生成）
+**/node_modules/
 
 # better-sqlite3 编译产物与平台/Node ABI 绑定，由 start_robot.sh 在本机自动重编
 robot-server/node_modules/better-sqlite3/build/
+
+# 本机生成的 HTTPS 证书（含私钥），start_robot.sh 首次启动时自动生成
+.certs/

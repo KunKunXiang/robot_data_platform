@@ -27,7 +27,7 @@ CAMERA_TOPICS = ("/camera1/image_raw", "/camera2/image_raw")
 STATE_TOPIC = "/joint_states"
 
 
-def read_stamps(bag_path: Path) -> tuple[dict[str, list[int]], dict[str, int]]:
+def read_stamps(bag_path: Path, camera_topics: tuple[str, str]) -> tuple[dict[str, list[int]], dict[str, int]]:
     try:
         import rosbag2_py
         from rclpy.serialization import deserialize_message
@@ -44,7 +44,7 @@ def read_stamps(bag_path: Path) -> tuple[dict[str, list[int]], dict[str, int]]:
         input_serialization_format="cdr", output_serialization_format="cdr")
     reader.open(storage_options, converter_options)
 
-    wanted = {*CAMERA_TOPICS, STATE_TOPIC}
+    wanted = {*camera_topics, STATE_TOPIC}
     types = {topic.name: topic.type for topic in reader.get_all_topics_and_types()}
     stamps: dict[str, list[int]] = {topic: [] for topic in wanted}
     counts: dict[str, int] = {}
@@ -105,15 +105,20 @@ def main() -> int:
     parser.add_argument("--max-pair-skew-ms", type=float, default=20.0,
                         help="左右目配对可接受的最大时间差（默认 20ms，30Hz 半帧）")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
+    parser.add_argument("--camera-topics", default=",".join(CAMERA_TOPICS),
+                        help="左右目话题，逗号分隔（默认 raw，可换压缩话题）")
     args = parser.parse_args()
 
-    stamps, counts = read_stamps(args.bag)
-    missing = [topic for topic in (*CAMERA_TOPICS, STATE_TOPIC) if not stamps[topic]]
+    camera_topics = tuple(part.strip() for part in args.camera_topics.split(",") if part.strip())
+    if len(camera_topics) != 2:
+        parser.error("--camera-topics 需要两个话题")
+    stamps, counts = read_stamps(args.bag, camera_topics)
+    missing = [topic for topic in (*camera_topics, STATE_TOPIC) if not stamps[topic]]
     report: dict[str, object] = {
         "bag": str(args.bag),
         "topics": {
             topic: {"count": len(stamps[topic]), "rate_hz": rate(stamps[topic])}
-            for topic in (*CAMERA_TOPICS, STATE_TOPIC)
+            for topic in (*camera_topics, STATE_TOPIC)
         },
     }
     if missing:
@@ -122,8 +127,8 @@ def main() -> int:
         return 2
 
     joint = stamps[STATE_TOPIC]
-    camera1 = stamps[CAMERA_TOPICS[0]]
-    camera2 = stamps[CAMERA_TOPICS[1]]
+    camera1 = stamps[camera_topics[0]]
+    camera2 = stamps[camera_topics[1]]
 
     camera1_to_joint = nearest_deltas(camera1, joint)
     camera2_to_joint = nearest_deltas(camera2, joint)

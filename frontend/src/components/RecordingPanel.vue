@@ -230,7 +230,7 @@ const elapsed = computed(() => {
 });
 const progress = computed(() => props.recording.plannedEpisodes > 0 ? Math.min(100, props.recording.completedEpisodes / props.recording.plannedEpisodes * 100) : 0);
 const phaseText = computed(() => {
-  if (props.recording.state === "preparing") return "正在启动 rosbag…";
+  if (props.recording.state === "preparing") return "正在启动 rosbag 并等待全部话题订阅就绪…";
   if (props.recording.state === "saving") return "正在关闭 rosbag 并保存元数据…";
   return `第 ${props.recording.episode ?? "-"} / ${props.recording.plannedEpisodes} 轮 · ${props.recording.continuous ? "不限时录制" : `上限 ${props.recording.episodeTime} 秒`}`;
 });

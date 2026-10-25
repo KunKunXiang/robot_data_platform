@@ -131,6 +131,100 @@ class PreviewTests(unittest.TestCase):
             for actual, (_, expected) in zip(decoded, reference):
                 np.testing.assert_array_equal(actual.to_ndarray(format='bgr24'), expected)
 
+    def test_h264_swapped_capture_timestamps_are_restored(self):
+        # 采集侧偶发把相邻两帧的采集时刻互换；预览必须还原数值而不是放弃整包。
+        with tempfile.TemporaryDirectory() as folder:
+            original = Path(folder) / 'original'
+            fixture(original)
+            bag = Path(folder) / 'swapped'
+            writer = rosbag2_py.SequentialWriter()
+            writer.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id='mcap'), rosbag2_py.ConverterOptions('cdr', 'cdr'))
+            writer.create_topic(rosbag2_py.TopicMetadata(name='/camera2/image_h264', type='sensor_msgs/msg/CompressedImage', serialization_format='cdr'))
+            source = reader_for(original, ['/camera2/image_h264'])
+            recorded = [0, 30_000_000, 120_000_000, 70_000_000, 150_000_000]
+            i = 0
+            while source.has_next():
+                _, raw, _ = source.read_next()
+                message = deserialize_message(raw, CompressedImage)
+                capture = EPOCH + recorded[i]
+                message.header.stamp.sec = capture // 1_000_000_000
+                message.header.stamp.nanosec = capture % 1_000_000_000
+                writer.write('/camera2/image_h264', serialize_message(message), EPOCH + i * 200_000_000 + 10_000_000)
+                i += 1
+            del writer
+            output = Path(folder) / 'native.mp4'
+            warnings = []
+            _, metadata = remux_h264(bag, '/camera2/image_h264', output, EPOCH, warnings=warnings)
+            self.assertTrue(metadata['stream_copy'])
+            with av.open(str(output)) as container:
+                decoded = list(container.decode(video=0))
+            self.assertEqual(len(decoded), 5)
+            np.testing.assert_allclose(
+                [float(frame.pts * frame.time_base) for frame in decoded],
+                np.array([0, 30, 70, 120, 150]) / 1e3, atol=1e-7)
+            self.assertTrue(any('顺序倒置' in warning for warning in warnings))
+
+    def test_late_camera_start_is_reported(self):
+        # 每个 Episode 都新起 rosbag2，各话题订阅匹配完成时刻不同；晚到的话题要点名。
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'dataset'; root.mkdir()
+            bag = root / 'episode_0000'
+            writer = rosbag2_py.SequentialWriter()
+            writer.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id='mcap'), rosbag2_py.ConverterOptions('cdr', 'cdr'))
+            for topic, kind in (('/joint_states', 'sensor_msgs/msg/JointState'), ('/camera1/image_raw', 'sensor_msgs/msg/Image')):
+                writer.create_topic(rosbag2_py.TopicMetadata(name=topic, type=kind, serialization_format='cdr'))
+            image = np.full((24, 32, 3), 10, np.uint8)
+            for i in range(15):
+                stamp = EPOCH + i * 100_000_000
+                writer.write('/joint_states', serialize_message(JointState(name=['1'], position=[float(i)])), stamp)
+                if i >= 6:  # 相机比 Episode 起点晚 0.6 秒才开始有数据
+                    writer.write('/camera1/image_raw', serialize_message(
+                        Image(height=24, width=32, encoding='rgb8', step=96, data=image.tobytes())), stamp)
+            del writer
+            output = Path(folder) / 'view'
+            build(root, output, 10)
+            source = json.loads((output / 'meta/rosbag_preview.json').read_text())
+            warnings = [issue for issue in source['issues'] if issue['level'] == 'warning']
+            self.assertEqual(len(warnings), 1)
+            self.assertIn('camera1', warnings[0]['reason'])
+            self.assertIn('晚 0.6 秒', warnings[0]['reason'])
+
+    def test_broken_episode_is_skipped_and_reported(self):
+        # 一个 Episode 坏掉时，其余数据照常生成，坏的那段列在 issues 里，
+        # 已经写出的半成品文件也必须清掉。
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'dataset'; root.mkdir()
+            fixture(root / 'episode_0000')
+            fixture(root / 'episode_0001')
+            broken = root / 'episode_0002'
+            writer = rosbag2_py.SequentialWriter()
+            writer.open(rosbag2_py.StorageOptions(uri=str(broken), storage_id='mcap'), rosbag2_py.ConverterOptions('cdr', 'cdr'))
+            for topic in ('/camera1/image_raw', '/camera2/image_raw'):
+                writer.create_topic(rosbag2_py.TopicMetadata(name=topic, type='sensor_msgs/msg/Image', serialization_format='cdr'))
+            image = np.full((24, 32, 3), 10, np.uint8)
+            writer.write('/camera1/image_raw', serialize_message(
+                Image(height=24, width=32, encoding='rgb8', step=96, data=image.tobytes())), EPOCH)
+            # 第二路相机用了不支持的编码：第一路的预览已经生成后才会失败。
+            writer.write('/camera2/image_raw', serialize_message(
+                Image(height=24, width=32, encoding='yuv422', step=96, data=image.tobytes())), EPOCH)
+            del writer
+            output = Path(folder) / 'view'
+            build(root, output, 15)
+            info = json.loads((output / 'meta/info.json').read_text())
+            self.assertEqual(info['total_episodes'], 2)
+            self.assertEqual(info['splits'], {'train': '0:2'})
+            rows = [json.loads(line) for line in (output / 'meta/episodes.jsonl').read_text().splitlines()]
+            self.assertEqual([row['episode_index'] for row in rows], [0, 1])
+            self.assertTrue((output / 'data/chunk-000/episode_000001.parquet').is_file())
+            self.assertFalse((output / 'data/chunk-000/episode_000002.parquet').exists())
+            self.assertEqual(len(list((output / 'videos').rglob('*.mp4'))), 8)
+            self.assertFalse(list((output / 'videos').rglob('episode_000002.mp4')))
+            source = json.loads((output / 'meta/rosbag_preview.json').read_text())
+            self.assertEqual(len(source['episodes']), 2)
+            errors = [issue for issue in source['issues'] if issue['level'] == 'error']
+            self.assertEqual([issue['source_episode'] for issue in errors], ['episode_0002'])
+            self.assertIn('暂不支持图像编码 yuv422', errors[0]['reason'])
+
     def test_sqlite_root_and_joint_only(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / 'bag'

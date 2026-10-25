@@ -96,33 +96,39 @@ ros2 control list_controllers
 平台默认使用两路规范话题：
 
 ```text
-/camera1/image_raw/compressed   网页预览
-/camera2/image_raw/compressed   网页预览
-/camera1/image_raw              ROS bag 原始图像
-/camera2/image_raw              ROS bag 原始图像
+/camera1/image_h264              ROS bag 录制（4K H264，默认）
+/camera2/image_h264              ROS bag 录制（4K H264，默认）
+/camera1/image_raw               ROS bag 原始图像（可选，需在录制面板勾选）
+/camera2/image_raw               ROS bag 原始图像（可选）
+/camera1/preview/compressed      网页预览
+/camera2/preview/compressed      网页预览
 ```
 
 新设备已有相机话题时，优先在新设备的 launch 中重映射到这些规范话题。这样无需改网页和
 视频转换逻辑。若必须使用不同名字或超过两路相机，需要同步更新 Robot Server 的
-`BAG_RECORD_TOPICS`、预览订阅和前端相机视图；不要只改录制话题。
+`BAG_CAMERA_RECORD_TOPICS`（录制，环境变量）与 `BAG_CAMERA_TOPICS`（预览，源码常量）、
+以及前端相机视图；不要只改录制话题。
 
-开始录制前确认原始图像确实在发布：
+开始录制前确认图像确实在发布：
 
 ```bash
-ros2 topic info /camera1/image_raw
-ros2 topic info /camera1/image_raw/compressed
-ros2 topic info /camera2/image_raw
-ros2 topic info /camera2/image_raw/compressed
+ros2 topic info /camera1/image_h264
+ros2 topic info /camera2/image_h264
+ros2 topic info /camera1/preview/compressed
 ```
 
 录制结束后检查 MCAP：
 
 ```bash
-ros2 bag info <数据集目录>/episodes/<片段>/rosbag
+ros2 bag info <数据集目录>/episode_0000
 ```
 
-其中应包含 `/joint_states` 和两路 raw 图像。compressed 话题只能用于预览，不能替代
-高画质原始录制。
+其中应包含 `/joint_states` 和勾选的图像话题。使用 H264 时 payload 是 Annex-B 访问单元，
+不是 JPEG；`preview/compressed` 只用于网页预览，不要当作录制源。
+
+录制器用 `ros2 bag record --start-paused` 先完成所有话题的订阅，再通过 PTY 发送空格
+同时开始写入；因此机器上必须有 `script`（util-linux，Ubuntu 默认自带），缺少时会退回
+直接录制并告警——此时各话题开头可能相差数秒。
 
 ## 5. 实现型号专属紧急释放
 

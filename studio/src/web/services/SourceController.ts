@@ -48,6 +48,14 @@ interface StudioManifestFile {
   contentType?: string | null;
 }
 
+/** 预览构建时记录的 Episode 问题（level=error 表示该 Episode 未生成预览） */
+interface StudioManifestIssue {
+  source_episode: string;
+  episode_index?: number;
+  level?: 'error' | 'warning';
+  reason: string;
+}
+
 interface StudioManifestResponse {
   ok?: boolean;
   name?: string;
@@ -55,6 +63,7 @@ interface StudioManifestResponse {
   status?: string;
   message?: string;
   error?: string;
+  issues?: StudioManifestIssue[];
 }
 
 export interface SourceControllerDeps {
@@ -571,6 +580,9 @@ export class SourceController {
       await this.initializeSource(source);
       if (!this.isOpenCurrent(generation)) return;
       this.deps.completeTask(taskId);
+      // 有问题的 Episode 已在服务端跳过或修复，这里明确告诉用户哪些数据需要复核。
+      const issues = Array.isArray(payload.issues) ? payload.issues : [];
+      if (issues.length) this.notifyManifestIssues(label, issues);
 
       const canonical = buildManifestUrl(url);
       this.syncUrl(canonical, options?.historyMode || 'replace');
@@ -587,6 +599,28 @@ export class SourceController {
       this.deps.showToast?.(msg, 'error');
       console.error('Failed to load manifest dataset', e);
     }
+  }
+
+  /**
+   * 预览构建会跳过无法处理的 Episode 并保留其余数据。问题清单必须显式展示，
+   * 否则用户只会发现少了几段，不知道是数据坏了。
+   */
+  private notifyManifestIssues(label: string, issues: StudioManifestIssue[]) {
+    const failed = issues.filter((issue) => issue.level !== 'warning');
+    const detail = issues
+      .slice(0, 3)
+      .map((issue) => {
+        const index = typeof issue.episode_index === 'number' ? `#${issue.episode_index}` : issue.source_episode;
+        return `${index}：${issue.reason}`;
+      })
+      .join('；');
+    const suffix = issues.length > 3 ? `；等 ${issues.length} 项` : '';
+    const message = failed.length
+      ? `${failed.length} 个 Episode 未生成预览，${detail}${suffix}`
+      : `${issues.length} 个 Episode 的数据问题已自动修复，${detail}${suffix}`;
+    this.deps.showToast?.(message, failed.length ? 'error' : 'warning');
+    this.deps.setDatasetLabel(`${label} · ${issues.length} 个 Episode 有问题`);
+    console.warn('[studio] rosbag preview issues', issues);
   }
 
   private extractManifestName(manifestUrl: string): string | undefined {

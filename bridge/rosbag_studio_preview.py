@@ -29,6 +29,8 @@ from sensor_msgs.msg import CompressedImage, Image, JointState
 from std_msgs.msg import Float64MultiArray
 
 PREVIEW_VERSION = 1
+# 相机流比 Episode 起点晚这么多才开始，说明录制开头的订阅匹配没跟上，数据缺失。
+START_SKEW_WARNING_NS = 500_000_000
 STATE = '/joint_states'
 ARM = '/arm_position_controller/commands'
 GRIPPER = '/gripper_position_controller/commands'
@@ -237,11 +239,14 @@ def encode_preview(directory, topic, kind, output, grid, fps, target_shape=None)
     return [height, width, 3]
 
 
-def remux_h264(directory, topic, output, origin, target_shape=None):
+def remux_h264(directory, topic, output, origin, target_shape=None, warnings=None):
     """Copy original access units into MP4, keeping order and capture intervals.
 
     No decoder, encoder or fixed-FPS resampling is involved. If the recording
     begins mid-GOP, show its first decodable IDR until the next captured frame.
+    A capture-side defect that exchanges the timestamps of two adjacent frames
+    is undone here; access unit order is display order, so only the two values
+    are swapped and the frames themselves never move.
     """
     import io
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -249,6 +254,9 @@ def remux_h264(directory, topic, output, origin, target_shape=None):
     container = None
     previous = None
     stamps = []
+    step = 0
+    repaired = 0
+    clamped = 0
     shape = None
     pixel_format = 'yuv420p'
     try:
@@ -275,8 +283,22 @@ def remux_h264(directory, topic, output, origin, target_shape=None):
             # Some third-party cameras use another epoch; fall back to the bag clock.
             if capture_stamp <= 0 or abs(capture_stamp - receive_stamp) > 60_000_000_000:
                 capture_stamp = int(receive_stamp)
-            if stamps and capture_stamp <= stamps[-1]:
-                raise ValueError(f'{topic}: 原始 H264 时间戳不递增，不能安全封装')
+            if stamps:
+                if capture_stamp <= stamps[-1]:
+                    # 采集侧的相邻两帧采集时刻偶发互换：码流顺序即显示顺序，
+                    # 只把两个时间值换回来，绝不调整帧本身的次序。
+                    gap = stamps[-1] - capture_stamp
+                    limit = max(1, step) * 3 // 2 if step else 100_000_000
+                    if gap and gap <= limit and (len(stamps) < 2 or capture_stamp > stamps[-2]):
+                        stamps[-1], capture_stamp = capture_stamp, stamps[-1]
+                        if previous is not None:
+                            previous.pts = previous.dts = 0 if len(stamps) == 1 else max(1, stamps[-1] - origin)
+                        repaired += 1
+                    else:
+                        capture_stamp = stamps[-1] + max(1, step)
+                        clamped += 1
+                else:
+                    step = capture_stamp - stamps[-1]
             stamps.append(capture_stamp)
             packet = av.Packet(payload)
             packet.pts = packet.dts = 0 if previous is None else max(1, capture_stamp - origin)
@@ -286,7 +308,11 @@ def remux_h264(directory, topic, output, origin, target_shape=None):
             if previous is not None:
                 if packet.dts <= previous.dts:
                     raise ValueError(f'{topic}: 原始 H264 时间戳早于 Episode 起点')
-                previous.duration = packet.dts - previous.dts
+                # 相机晚于 Episode 起点开机时，首帧跨度可能超过 32 位；
+                # duration 只是描述值，超出范围就交给封装器按 DTS 推导。
+                cover = packet.dts - previous.dts
+                if cover < 2 ** 31:
+                    previous.duration = int(cover)
                 container.mux(previous)
             previous = packet
         if previous is None:
@@ -297,6 +323,11 @@ def remux_h264(directory, topic, output, origin, target_shape=None):
     finally:
         if container is not None:
             container.close()
+    if warnings is not None:
+        if repaired:
+            warnings.append(f'{repaired} 处相邻帧采集时刻顺序倒置，已按码流顺序还原')
+        if clamped:
+            warnings.append(f'{clamped} 处采集时刻无法排序，已按一帧间隔钳制')
     return shape, {
         'video.fps': round(1_000_000_000 / max(1, period)), 'video.codec': 'h264',
         'video.pix_fmt': pixel_format, 'video.is_depth_map': False,
@@ -304,16 +335,14 @@ def remux_h264(directory, topic, output, origin, target_shape=None):
     }
 
 
-def build(root, output, fps):
-    paths = episodes(root)
-    output.mkdir(parents=True, exist_ok=False)
-    meta = output / 'meta'
-    meta.mkdir()
-    episode_rows, provenance, tasks = [], [], []
-    feature_specs = {}
-    total = 0
-    for index, directory in enumerate(paths):
-        emit(f'读取 {directory.name}', episode=index + 1, total=len(paths))
+def build_episode(directory, root, output, fps, index, progress, hints, offset, tasks):
+    """Build one episode and return its metadata.
+
+    Raises ValueError when the bag cannot be previewed; files already written
+    are removed so the caller can skip this episode and keep the others.
+    """
+    written, warnings = [], []
+    try:
         reader = reader_for(directory)
         types = {t.name: t.type for t in reader.get_all_topics_and_types()}
         cameras = image_topics(types)
@@ -322,29 +351,36 @@ def build(root, output, fps):
         starts, ends = [], []
         topics = set(cameras[k][0] for k in cameras) | set(numeric)
         if not topics:
-            raise ValueError(f'{directory.name}: 没有可预览的图像或关节话题')
+            raise ValueError('没有可预览的图像或关节话题')
         reader = reader_for(directory, topics)
+        first_by_topic = {}
         while reader.has_next():
-            _, _, stamp = reader.read_next()
+            topic, _, stamp = reader.read_next()
+            stamp = int(stamp)
+            first_by_topic.setdefault(topic, stamp)
             if not starts:
-                starts.append(int(stamp))
-            ends[:] = [int(stamp)]
+                starts.append(stamp)
+            ends[:] = [stamp]
         if not starts:
-            raise ValueError(f'{directory.name}: bag 为空')
+            raise ValueError('bag 为空')
         origin, end = starts[0], ends[0]
+        streams = {topic: camera for camera, (topic, _) in cameras.items()}
+        streams.update({topic: topic.strip('/') for topic in numeric})
+        for stream_topic, label in streams.items():
+            late = first_by_topic.get(stream_topic, origin) - origin
+            if late >= START_SKEW_WARNING_NS:
+                warnings.append(f'{label}: 比 Episode 起点晚 {late / 1e9:.1f} 秒才开始收到数据')
         count = max(1, (end - origin) * fps // 1_000_000_000 + 1)
         grid = [origin + i * 1_000_000_000 // fps for i in range(count)]
         sidecar_path = root / f'{directory.name}.json' if directory != root else root / 'episode.json'
         sidecar = json.loads(sidecar_path.read_text()) if sidecar_path.is_file() else {}
         task = str(sidecar.get('task') or 'ROS 2 bag preview')
-        if task not in tasks:
-            tasks.append(task)
         columns = {
             'timestamp': pa.array([i / fps for i in range(count)], pa.float32()),
             'frame_index': pa.array(range(count), pa.int64()),
             'episode_index': pa.array([index] * count, pa.int64()),
-            'index': pa.array(range(total, total + count), pa.int64()),
-            'task_index': pa.array([tasks.index(task)] * count, pa.int64()),
+            'index': pa.array(range(offset, offset + count), pa.int64()),
+            'task_index': pa.array([tasks.index(task) if task in tasks else len(tasks)] * count, pa.int64()),
         }
         specs = {}
         if STATE in numeric:
@@ -362,36 +398,79 @@ def build(root, output, fps):
                     columns[key] = pa.array(values, pa.list_(pa.float32(), len(values[0])))
                     specs[key] = {'dtype': 'float32', 'shape': [len(values[0])], 'names': None}
         for camera, (topic, kind) in cameras.items():
-            emit(f'{directory.name}: 生成 {camera} 预览', episode=index + 1, total=len(paths))
+            emit(f'{directory.name}: 生成 {camera} 预览', episode=progress[0], total=progress[1])
             key = f'observation.images.{camera}'
             relative = f'videos/chunk-{index // 1000:03d}/{key}/episode_{index:06d}.mp4'
+            written.append(output / relative)
+            video_warnings = []
             if topic.endswith('/image_h264'):
                 shape, video_info = remux_h264(directory, topic, output / relative, origin,
-                                              feature_specs.get(key, {}).get('shape'))
+                                              hints.get(key, {}).get('shape'), video_warnings)
             else:
                 shape = encode_preview(directory, topic, kind, output / relative, grid, fps,
-                                       feature_specs.get(key, {}).get('shape'))
+                                       hints.get(key, {}).get('shape'))
                 video_info = {'video.fps': fps, 'video.codec': 'h264', 'video.pix_fmt': 'yuv420p', 'video.is_depth_map': False}
+            warnings.extend(f'{camera}: {warning}' for warning in video_warnings)
             specs[key] = {'dtype': 'video', 'shape': shape, 'names': ['height', 'width', 'channel'],
                           'info': video_info}
         for key, spec in specs.items():
-            if key in feature_specs and spec != feature_specs[key]:
-                raise ValueError(f'{directory.name}: {key} 的结构与其他 Episode 不一致')
-            feature_specs[key] = spec
+            if key in hints and spec != hints[key]:
+                raise ValueError(f'{key} 的结构与其他 Episode 不一致')
         data_path = output / f'data/chunk-{index // 1000:03d}/episode_{index:06d}.parquet'
         data_path.parent.mkdir(parents=True, exist_ok=True)
+        written.append(data_path)
         pq.write_table(pa.table(columns), data_path)
-        episode_rows.append({'episode_index': index, 'length': count, 'tasks': [task]})
-        provenance.append({'episode_index': index, 'source_episode': directory.relative_to(root).as_posix(),
-                           'source_start_ns': origin, 'source_end_ns': end, 'topics': types,
-                           'cameras': {key: value[0] for key, value in cameras.items()}})
-        total += count
+    except Exception:
+        for path in written:
+            path.unlink(missing_ok=True)
+        raise
+    return {
+        'count': count, 'task': task, 'specs': specs, 'warnings': warnings,
+        'row': {'episode_index': index, 'length': count, 'tasks': [task]},
+        'provenance': {'episode_index': index, 'source_episode': directory.relative_to(root).as_posix(),
+                       'source_start_ns': origin, 'source_end_ns': end, 'topics': types,
+                       'cameras': {key: value[0] for key, value in cameras.items()}},
+    }
+
+
+def build(root, output, fps):
+    paths = episodes(root)
+    output.mkdir(parents=True, exist_ok=False)
+    meta = output / 'meta'
+    meta.mkdir()
+    episode_rows, provenance, tasks, issues = [], [], [], []
+    feature_specs = {}
+    total = 0
+    for index, directory in enumerate(paths):
+        emit(f'读取 {directory.name}', episode=index + 1, total=len(paths))
+        try:
+            episode = build_episode(directory, root, output, fps, len(episode_rows),
+                                    (index + 1, len(paths)), feature_specs, total, tasks)
+        except Exception as error:
+            # 单个 Episode 坏掉不影响其余数据：跳过后在预览元数据里列出原因。
+            issues.append({'source_episode': directory.relative_to(root).as_posix(),
+                           'level': 'error', 'reason': str(error)})
+            emit(f'{directory.name}: 跳过（{error}）', episode=index + 1, total=len(paths), error=True)
+            continue
+        if episode['task'] not in tasks:
+            tasks.append(episode['task'])
+        feature_specs.update(episode['specs'])
+        episode_rows.append(episode['row'])
+        provenance.append(episode['provenance'])
+        total += episode['count']
+        if episode['warnings']:
+            issues.append({'source_episode': episode['provenance']['source_episode'],
+                           'episode_index': episode['row']['episode_index'], 'level': 'warning',
+                           'reason': '；'.join(episode['warnings'])})
+    if not episode_rows:
+        raise ValueError('所有 Episode 都无法生成预览：' + '；'.join(
+            f"{issue['source_episode']}: {issue['reason']}" for issue in issues))
     for key in ('timestamp', 'frame_index', 'episode_index', 'index', 'task_index'):
         feature_specs[key] = {'dtype': 'float32' if key == 'timestamp' else 'int64', 'shape': [1], 'names': None}
     info = {'codebase_version': 'v2.1', 'robot_type': 'rosbag2', 'source_format': 'rosbag2', 'preview_only': True,
-            'total_episodes': len(paths), 'total_frames': total, 'total_tasks': len(tasks),
-            'total_videos': sum(len(p['cameras']) for p in provenance), 'total_chunks': math.ceil(len(paths) / 1000),
-            'chunks_size': 1000, 'fps': fps, 'splits': {'train': f'0:{len(paths)}'},
+            'total_episodes': len(episode_rows), 'total_frames': total, 'total_tasks': len(tasks),
+            'total_videos': sum(len(p['cameras']) for p in provenance), 'total_chunks': math.ceil(len(episode_rows) / 1000),
+            'chunks_size': 1000, 'fps': fps, 'splits': {'train': f'0:{len(episode_rows)}'},
             'data_path': 'data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet',
             'video_path': 'videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4',
             'features': feature_specs}
@@ -399,9 +478,10 @@ def build(root, output, fps):
     (meta / 'episodes.jsonl').write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in episode_rows))
     (meta / 'tasks.jsonl').write_text(''.join(json.dumps({'task_index': i, 'task': task}, ensure_ascii=False) + '\n' for i, task in enumerate(tasks)))
     (meta / 'rosbag_preview.json').write_text(json.dumps({'version': PREVIEW_VERSION, 'episodes': provenance,
+        'issues': issues,
         'depth_display_range_metres': [0, 5], 'sampling': 'bag receive clock; nearest state, previous command; H264 keeps original access units and capture cadence, holding the first decodable IDR before the next frame; other videos hold last image',
         'training_export': False}, ensure_ascii=False, indent=2))
-    emit('ROS 2 bag 预览已就绪', episodes=len(paths), frames=total)
+    emit('ROS 2 bag 预览已就绪', episodes=len(episode_rows), frames=total, issues=len(issues))
 
 
 def main():

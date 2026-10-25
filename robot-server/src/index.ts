@@ -865,8 +865,16 @@ function startRecordingEpisode(session: RecordingSession): boolean {
   };
 
   startedRecorder.on("ready", () => {
-    if (recorder !== startedRecorder) return;
-    recordingStatus = { ...recordingStatus, state: "recording", startedAt: Date.now() };
+    if (recorder !== startedRecorder || recordingStopInFlight) return;
+    // 录制器在"全部话题已订阅"之后才放行写入，这里就是文件里第一帧的时刻。
+    const startedAt = Date.now();
+    try {
+      const raw = fs.existsSync(sidecarPath) ? JSON.parse(fs.readFileSync(sidecarPath, "utf8")) : {};
+      fs.writeFileSync(sidecarPath, JSON.stringify({ ...raw, startedAt }, null, 2));
+    } catch (error) {
+      console.error("[Server] 更新录制起始时间失败:", error);
+    }
+    recordingStatus = { ...recordingStatus, state: "recording", startedAt };
     publishRecordingStatus();
     clearRecordingAutoStopTimer();
     if (!session.continuous) {
@@ -2380,6 +2388,7 @@ app.get("/api/datasets/:dataset/studio-manifest", (req, res) => {
   try {
     let viewRoot = fs.realpathSync(root);
     let previewVersion = "";
+    let previewIssues: unknown[] = [];
     if (!fs.existsSync(path.join(root, "meta/info.json")) && studioRosbagPreview.isBag(root)) {
       if (recordingStatus.dataset === dataset && ["preparing", "recording", "saving"].includes(recordingStatus.state)) {
         res.status(409).json({ ok: false, error: "请结束当前录制后再打开 ROS bag 预览" }); return;
@@ -2392,6 +2401,7 @@ app.get("/api/datasets/:dataset/studio-manifest", (req, res) => {
       }
       viewRoot = preview.root;
       previewVersion = preview.fingerprint;
+      previewIssues = preview.issues ?? [];
     }
     const files: Array<{ logicalPath: string; url: string; sizeBytes?: number; contentType?: string }> = [];
     const walk = (dir: string, prefix: string) => {
@@ -2415,7 +2425,13 @@ app.get("/api/datasets/:dataset/studio-manifest", (req, res) => {
       }
     };
     walk(viewRoot, "");
-    res.json({ ok: true, name: dataset, ...(previewVersion ? { sourceFormat: "rosbag2", previewOnly: true } : {}), files });
+    res.json({
+      ok: true, name: dataset,
+      ...(previewVersion ? { sourceFormat: "rosbag2", previewOnly: true } : {}),
+      files,
+      // 无法生成预览或存在数据质量问题的 Episode，供页面提示。
+      ...(previewIssues.length ? { issues: previewIssues } : {}),
+    });
   } catch (error) {
     res.status(500).json({ ok: false, error: error instanceof Error ? error.message : "读取数据集失败" });
   }

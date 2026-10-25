@@ -47,6 +47,18 @@ class StudioRosbagPreview {
         }
         return path_1.default.join(root, ".lerobot-web", "studio-rosbag");
     }
+    /** 读取预览构建时记录的 Episode 问题清单；缺失或损坏时按“无问题”处理。 */
+    readIssues(root) {
+        try {
+            const preview = JSON.parse(fs_1.default.readFileSync(path_1.default.join(root, "meta/rosbag_preview.json"), "utf-8"));
+            if (!Array.isArray(preview?.issues))
+                return [];
+            return preview.issues.filter((issue) => issue && typeof issue.reason === "string" && typeof issue.source_episode === "string");
+        }
+        catch {
+            return [];
+        }
+    }
     cachedRoot(root, fingerprint) {
         if (!/^[a-f0-9]{64}$/.test(fingerprint))
             throw new Error("无效的预览版本");
@@ -72,7 +84,13 @@ class StudioRosbagPreview {
         const base = this.cacheBase(root);
         const destination = path_1.default.join(base, fingerprint);
         if (fs_1.default.existsSync(path_1.default.join(destination, "meta/info.json"))) {
-            return { state: "ready", message: "ROS 2 bag 预览已就绪", fingerprint, root: this.cachedRoot(root, fingerprint) };
+            const readyRoot = this.cachedRoot(root, fingerprint);
+            const issues = this.readIssues(readyRoot);
+            return {
+                state: "ready",
+                message: issues.length ? `ROS 2 bag 预览已就绪，${issues.length} 个 Episode 有问题` : "ROS 2 bag 预览已就绪",
+                fingerprint, root: readyRoot, issues,
+            };
         }
         const previous = this.jobs.get(key);
         if (previous && !(retry && previous.state === "error"))
@@ -139,10 +157,13 @@ class StudioRosbagPreview {
                         throw new Error("源 bag 已变化，请重新打开数据集");
                     if (!fs_1.default.existsSync(path_1.default.join(temporary, "meta/info.json")))
                         throw new Error("未生成有效的预览元数据");
+                    status.issues = this.readIssues(temporary);
                     fs_1.default.renameSync(temporary, destination);
                     status.state = "ready";
                     status.root = destination;
-                    status.message = "ROS 2 bag 预览已就绪";
+                    status.message = status.issues.length
+                        ? `ROS 2 bag 预览已就绪，${status.issues.length} 个 Episode 有问题`
+                        : "ROS 2 bag 预览已就绪";
                 }
                 catch (reason) {
                     status.state = "error";

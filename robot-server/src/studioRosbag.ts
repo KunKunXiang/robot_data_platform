@@ -3,11 +3,20 @@ import path from "path";
 import crypto from "crypto";
 import { spawn } from "child_process";
 
+export type PreviewIssue = {
+  source_episode: string;
+  episode_index?: number;
+  level?: "error" | "warning";
+  reason: string;
+};
+
 export type PreviewStatus = {
   state: "preparing" | "ready" | "error";
   message: string;
   fingerprint: string;
   root?: string;
+  /** 无法生成预览、或已生成但有数据质量问题的 Episode。 */
+  issues?: PreviewIssue[];
 };
 
 /** ROS bags are authoritative. Only disposable preview files live under this directory. */
@@ -48,6 +57,18 @@ export class StudioRosbagPreview {
     return path.join(root, ".lerobot-web", "studio-rosbag");
   }
 
+  /** 读取预览构建时记录的 Episode 问题清单；缺失或损坏时按“无问题”处理。 */
+  private readIssues(root: string): PreviewIssue[] {
+    try {
+      const preview = JSON.parse(fs.readFileSync(path.join(root, "meta/rosbag_preview.json"), "utf-8"));
+      if (!Array.isArray(preview?.issues)) return [];
+      return preview.issues.filter((issue: PreviewIssue) =>
+        issue && typeof issue.reason === "string" && typeof issue.source_episode === "string");
+    } catch {
+      return [];
+    }
+  }
+
   cachedRoot(root: string, fingerprint: string): string {
     if (!/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error("无效的预览版本");
     const base = this.cacheBase(root);
@@ -70,7 +91,13 @@ export class StudioRosbagPreview {
     const base = this.cacheBase(root);
     const destination = path.join(base, fingerprint);
     if (fs.existsSync(path.join(destination, "meta/info.json"))) {
-      return { state: "ready", message: "ROS 2 bag 预览已就绪", fingerprint, root: this.cachedRoot(root, fingerprint) };
+      const readyRoot = this.cachedRoot(root, fingerprint);
+      const issues = this.readIssues(readyRoot);
+      return {
+        state: "ready",
+        message: issues.length ? `ROS 2 bag 预览已就绪，${issues.length} 个 Episode 有问题` : "ROS 2 bag 预览已就绪",
+        fingerprint, root: readyRoot, issues,
+      };
     }
     const previous = this.jobs.get(key);
     if (previous && !(retry && previous.state === "error")) return previous;
@@ -121,10 +148,13 @@ export class StudioRosbagPreview {
           }
           if (this.sourceFingerprint(root) !== fingerprint) throw new Error("源 bag 已变化，请重新打开数据集");
           if (!fs.existsSync(path.join(temporary, "meta/info.json"))) throw new Error("未生成有效的预览元数据");
+          status.issues = this.readIssues(temporary);
           fs.renameSync(temporary, destination);
           status.state = "ready";
           status.root = destination;
-          status.message = "ROS 2 bag 预览已就绪";
+          status.message = status.issues.length
+            ? `ROS 2 bag 预览已就绪，${status.issues.length} 个 Episode 有问题`
+            : "ROS 2 bag 预览已就绪";
         } catch (reason) {
           status.state = "error";
           status.message = reason instanceof Error ? reason.message : String(reason);

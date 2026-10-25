@@ -32,6 +32,10 @@ async function main() {
     "(root / 'multicam').mkdir()", "fixture(root / 'multicam' / 'episode_0007')",
     "fixture(root / 'sqlite', 'sqlite3', images=False)",
     "(root / 'broken').mkdir()", "(root / 'broken' / 'broken.mcap').write_bytes(b'invalid bag')",
+    // 半坏数据集：一段可用、一段无法打开，预览应保留可用部分并报告问题。
+    "(root / 'partial').mkdir()", "fixture(root / 'partial' / 'episode_0000')",
+    "(root / 'partial' / 'episode_0001').mkdir()",
+    "(root / 'partial' / 'episode_0001' / 'episode_0001.mcap').write_bytes(b'invalid bag')",
   ].join('\n')], { cwd: project });
   const server = spawn('node', ['robot-server/dist/index.js'], { cwd: project, env: {
     ...process.env, PORT: String(port), DATASET_ROOT: root, DATA_ONLY: '1', ENABLE_CAMERA: '0', ENABLE_WEBRTC: '0',
@@ -84,6 +88,14 @@ async function main() {
     assert.equal((await request(metadata.url)).status, 200);
     const sqlite = await readyManifest('sqlite');
     assert.equal(sqlite.sourceFormat, 'rosbag2');
+    // 一段坏掉的数据集仍然生成预览，坏的那段通过 issues 报给页面。
+    const partial = await readyManifest('partial');
+    assert.equal(partial.files.filter(f => f.logicalPath.endsWith('.mp4')).length, 4);
+    assert.ok(Array.isArray(partial.issues), 'issues must be reported');
+    assert.equal(partial.issues.length, 1);
+    assert.equal(partial.issues[0].source_episode, 'episode_0001');
+    assert.equal(partial.issues[0].level, 'error');
+    assert.ok(partial.issues[0].reason);
     response = await request('/api/datasets');
     const listing = await response.json();
     assert.ok(listing.datasets.some(d => d.name === 'sqlite'), 'root SQLite bag is discoverable');

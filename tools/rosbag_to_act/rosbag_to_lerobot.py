@@ -250,6 +250,17 @@ def previous(samples: list[Timed], timestamp: int, max_age_ns: int) -> Timed | N
     return result if timestamp - result.timestamp <= max_age_ns else None
 
 
+def fit_resize(image: np.ndarray, box: tuple[int, int]) -> np.ndarray:
+    """等比缩放到 box 以内：不同长宽比的相机不会被拉变形。"""
+    box_w, box_h = box
+    height, width = image.shape[:2]
+    scale = min(box_w / width, box_h / height)
+    if abs(scale - 1.0) < 1e-3:
+        return image
+    return cv2.resize(image, (max(2, round(width * scale)), max(2, round(height * scale))),
+                      interpolation=cv2.INTER_AREA)
+
+
 def camera_sample(images, video, timestamp: int, max_delta_ns: int, size):
     """raw 用内存里的 Timed 列表，h264 用解码后的视频按帧号取图。"""
     if video is not None:
@@ -263,7 +274,7 @@ def camera_sample(images, video, timestamp: int, max_delta_ns: int, size):
             return None
         image, stamp = sample.value, sample.timestamp
     if size is not None:
-        image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+        image = fit_resize(image, size)
     return Timed(stamp, image)
 
 
@@ -278,12 +289,12 @@ def task_for_episode(path: Path, fallback: str) -> str:
         return fallback
 
 
-def features(shape: tuple[int, ...], camera_keys: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+def features(shapes: dict[str, tuple[int, ...]]) -> dict[str, dict[str, Any]]:
     spec: dict[str, dict[str, Any]] = {
         "observation.state": {"dtype": "float32", "shape": (6,), "names": JOINT_NAMES},
         "action": {"dtype": "float32", "shape": (6,), "names": JOINT_NAMES},
     }
-    for key in camera_keys:
+    for key, shape in shapes.items():
         spec[f"observation.images.{key}"] = {
             "dtype": "video", "shape": shape, "names": ["height", "width", "channel"]}
     return spec
@@ -389,7 +400,7 @@ def main() -> None:
                         extra_ok = False
                         break
                     if image_size is not None:
-                        image = cv2.resize(image, image_size, interpolation=cv2.INTER_AREA)
+                        image = fit_resize(image, image_size)
                     record[key] = image
                 if not extra_ok:
                     continue
@@ -406,7 +417,7 @@ def main() -> None:
                 dataset = create_dataset(
                     repo_id=args.repo_id, fps=args.fps, root=args.output,
                     robot_type="so101_follower",
-                    features=features(frames[0]["camera1"].shape, camera_keys),
+                    features=features({key: frames[0][key].shape for key in camera_keys}),
                     streaming_encoding=True)
             if dataset is not None:
                 task = task_for_episode(episode_path, args.task)

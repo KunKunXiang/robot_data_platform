@@ -17,6 +17,8 @@
           <div class="camera-grid">
             <CameraView :stream="cameraStream" :frame="cameraFrame" :latency-ms="cameraLatency" fallback-src="/video/camera" kicker="OVERHEAD" title="俯视相机" placeholder="等待摄像头 1 画面..." hint="cam_0" live-text="实时" wait-text="等待" />
             <CameraView :stream="camera2Stream" :frame="camera2Frame" :latency-ms="camera2Latency" fallback-src="/video/camera2" kicker="GRIPPER" title="末端相机" placeholder="等待摄像头 2 画面..." hint="cam_1" live-text="实时" wait-text="等待" />
+            <CameraView :stream="camera3Stream" :frame="camera3Frame" :latency-ms="camera3Latency" kicker="USB CAM 3" title="第三视角" placeholder="等待摄像头 3 画面..." hint="cam_2" live-text="实时" wait-text="等待" />
+            <CameraView :stream="camera4Stream" :frame="camera4Frame" :latency-ms="camera4Latency" kicker="USB CAM 4" title="第四视角" placeholder="等待摄像头 4 画面..." hint="cam_3" live-text="实时" wait-text="等待" />
           </div>
         </section>
 

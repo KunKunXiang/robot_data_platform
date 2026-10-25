@@ -57,10 +57,12 @@
         </section>
         <section class="live-workspace" aria-label="实时可视化">
           <div class="panel live-panel">
-            <div class="workspace-heading"><div><p>实时可视化</p><h1>多相机采集视图</h1></div><div class="camera-summary"><span class="camera-count">2 路摄像头</span><el-tag size="small" effect="plain" type="info">平均延迟 {{ averageCameraLatency === null ? "--" : `${averageCameraLatency} 毫秒` }}</el-tag></div></div>
+            <div class="workspace-heading"><div><p>实时可视化</p><h1>多相机采集视图</h1></div><div class="camera-summary"><span class="camera-count">4 路摄像头（GMSL 双目 + 2 路 USB）</span><el-tag size="small" effect="plain" type="info">平均延迟 {{ averageCameraLatency === null ? "--" : `${averageCameraLatency} 毫秒` }}</el-tag></div></div>
             <div class="camera-grid">
               <section class="camera-view" aria-label="RGB 摄像头 1 画面"><CameraView :stream="cameraViewsSwapped ? camera2Stream : cameraStream" :frame="cameraViewsSwapped ? camera2Frame : cameraFrame" :fallback-src="cameraViewsSwapped ? '/video/camera2' : '/video/camera'" :latency-ms="cameraViewsSwapped ? metrics.camera2Latency : metrics.cameraLatency" kicker="RGB CAM 1" title="实时画面" placeholder="等待摄像头 1 画面…" :hint="`/dev/video${cameraViewsSwapped ? activeCameras.camera2 : activeCameras.camera}`" liveText="实时" waitText="等待" /></section>
               <section class="camera-view" aria-label="RGB 摄像头 2 画面"><CameraView :stream="cameraViewsSwapped ? cameraStream : camera2Stream" :frame="cameraViewsSwapped ? cameraFrame : camera2Frame" :fallback-src="cameraViewsSwapped ? '/video/camera' : '/video/camera2'" :latency-ms="cameraViewsSwapped ? metrics.cameraLatency : metrics.camera2Latency" kicker="RGB CAM 2" title="实时画面" placeholder="等待摄像头 2 画面…" :hint="`/dev/video${cameraViewsSwapped ? activeCameras.camera : activeCameras.camera2}`" liveText="实时" waitText="等待" /></section>
+              <section class="camera-view" aria-label="USB 摄像头 3 画面"><CameraView :stream="camera3Stream" :frame="camera3Frame" :latency-ms="metrics.camera3Latency" kicker="USB CAM 3" title="第三视角" placeholder="等待摄像头 3 画面…" hint="usb" liveText="实时" waitText="等待" /></section>
+              <section class="camera-view" aria-label="USB 摄像头 4 画面"><CameraView :stream="camera4Stream" :frame="camera4Frame" :latency-ms="metrics.camera4Latency" kicker="USB CAM 4" title="第四视角" placeholder="等待摄像头 4 画面…" hint="usb" liveText="实时" waitText="等待" /></section>
             </div>
           </div>
           <section class="panel joint-state-card" aria-label="Joint State">

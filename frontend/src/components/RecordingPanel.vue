@@ -138,12 +138,19 @@ function onEpisodeKey(event: KeyboardEvent) {
     emit("begin");
   }
 }
+let rateTimer: ReturnType<typeof setInterval> | null = null;
 onMounted(() => {
   tickTimer = setInterval(() => { now.value = Date.now(); }, 1000);
   window.addEventListener("keydown", onEpisodeKey);
   void refreshTopics();
+  // 面板空闲时每 6 秒重测一次频率，录制中不打扰。
+  rateTimer = setInterval(() => {
+    if (props.busy || active.value || topicsLoading.value) return;
+    void refreshTopics();
+  }, 6000);
 });
 onBeforeUnmount(() => {
+  if (rateTimer) clearInterval(rateTimer);
   if (tickTimer) clearInterval(tickTimer);
   window.removeEventListener("keydown", onEpisodeKey);
 });

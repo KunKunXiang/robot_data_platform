@@ -842,8 +842,9 @@ function startRecordingEpisode(session) {
     fs_1.default.mkdirSync(datasetDir, { recursive: true });
     fs_1.default.writeFileSync(sidecarPath, JSON.stringify({
         dataset: session.dataset, task: session.task, robotType: "so101_follower", episode, startedAt: Date.now(), endedAt: null,
+        topics: session.topics,
     }, null, 2));
-    const startedRecorder = new bagRecorder_1.BagRecorderProcess(episodeDir, BAG_RECORD_TOPICS);
+    const startedRecorder = new bagRecorder_1.BagRecorderProcess(episodeDir, session.topics);
     startedRecorder.on("log", ({ level, message }) => {
         persistRuntimeLog("recorder", level, message);
         broadcastControl({ type: "bridge_log", source: "recorder", level, message });
@@ -3774,6 +3775,56 @@ app.post("/api/training/jobs/:job/resume", (req, res) => {
         }
     }).catch((error) => res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) }));
 });
+// 录制前的话题发现：先列话题，再单独测频率（订阅 2 秒），避免一次请求等太久。
+const ROS_TOPIC_IGNORE = new Set(["/parameter_events", "/rosout", "/rosout_agg", "/tf_static", "/clock"]);
+const isTopicName = (topic) => topic.startsWith("/")
+    && [...topic].every((character) => character === "/" || /[0-9A-Za-z_]/.test(character));
+app.get("/api/ros/topics", (_req, res) => {
+    (0, child_process_1.execFile)("ros2", ["topic", "list", "-t"], { timeout: 10000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+        if (error) {
+            res.status(503).json({ ok: false, error: stderr.trim().split("\n").pop() || error.message });
+            return;
+        }
+        const topics = stdout.split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .map((line) => {
+            const [name, type] = line.split(/\s+/);
+            return { name, type: (type || "").replace(/^\[|\]$/g, "") };
+        })
+            .filter((topic) => topic.name.startsWith("/") && !ROS_TOPIC_IGNORE.has(topic.name))
+            .sort((left, right) => left.name.localeCompare(right.name));
+        res.json({ ok: true, topics });
+    });
+});
+app.get("/api/ros/topic-rates", (req, res) => {
+    const topics = String(req.query.topics || "").split(",")
+        .map((topic) => topic.trim())
+        .filter((topic) => /^\/[A-Za-z0-9_/]+$/.test(topic))
+        .slice(0, 32);
+    if (topics.length === 0) {
+        res.status(400).json({ ok: false, error: "需要 topics 参数" });
+        return;
+    }
+    const seconds = Math.min(5, Math.max(1, Number(req.query.seconds) || 2));
+    const script = path_1.default.join(BRIDGE_DIR, "topic_rates.py");
+    (0, child_process_1.execFile)(ROS_PYTHON_PATH, [script, ...topics, "--seconds", String(seconds)], { timeout: (seconds + 8) * 1000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+        if (error) {
+            res.status(503).json({
+                ok: false,
+                error: stderr.trim().split("\n").pop() || error.message,
+            });
+            return;
+        }
+        const lastLine = stdout.trim().split("\n").pop() || "{}";
+        try {
+            res.json({ ok: true, seconds, rates: JSON.parse(lastLine) });
+        }
+        catch {
+            res.status(503).json({ ok: false, error: "无法解析频率输出" });
+        }
+    });
+});
 app.post("/api/recording/start", (req, res) => {
     if (evaluationProcesses.size > 0) {
         res.status(409).json({ ok: false, error: "模型评估正在占用机械臂和摄像头" });
@@ -3789,6 +3840,17 @@ app.post("/api/recording/start", (req, res) => {
     }
     const dataset = cleanDatasetName(req.body.dataset);
     const task = typeof req.body.task === "string" ? req.body.task.trim() : "";
+    const requestedTopics = Array.isArray(req.body.topics) ? req.body.topics : [];
+    const recordTopics = [...new Set(requestedTopics
+            .filter((topic) => typeof topic === "string" && isTopicName(topic)))];
+    if (requestedTopics.length > 0 && recordTopics.length === 0) {
+        res.status(400).json({ ok: false, error: "录制话题无效" });
+        return;
+    }
+    if (recordTopics.length > 32) {
+        res.status(400).json({ ok: false, error: "录制话题过多（最多 32 个）" });
+        return;
+    }
     const plannedEpisodes = Number(req.body.plannedEpisodes ?? 1);
     const requestedEpisodeTime = Number(req.body.episodeTime ?? 20);
     const episodeTime = Number.isInteger(requestedEpisodeTime) && requestedEpisodeTime > 0 ? requestedEpisodeTime : 20;
@@ -3838,6 +3900,7 @@ app.post("/api/recording/start", (req, res) => {
     const session = {
         dataset, task, nextEpisode: nextIndex, completedEpisodes: 0,
         plannedEpisodes, episodeTime, continuous, active: true,
+        topics: recordTopics.length > 0 ? recordTopics : BAG_RECORD_TOPICS,
     };
     recordingSession = session;
     recordingStatus = {

@@ -56,7 +56,9 @@ cd ~/robot_data_platform
 
 该脚本不会启动 `ros2_control`、控制器和 ROS2 控制桥，服务端以 `DATA_ONLY=1` 运行，遥操作与实机录制不可用，其余数据能力不变。
 
-Robot Server 默认通过 ROS2 compressed 图像话题接收 USB 摄像头用于网页预览；相机节点同时发布 raw 图像，录制 ROS bag 时使用 raw 话题保存最高画质。两类话题均使用 QoS 深度 1，并在预览队列只保留最新帧，降低延迟。
+Robot Server 通过 `/cameraN/preview/compressed`（640×360、约 20 Hz）接收预览；录制 ROS bag 使用 `/cameraN/image_h264`（4K H264，双路约 8 MB/s，实测满 30 Hz）。raw 720p 双路需要 165 MB/s，实测会掉到 23~25 Hz，因此不再作为默认录制源。
+
+录制面板会列出当前 ROS 话题并订阅 2 秒测量实际频率，勾选后只把这些话题写入 bag；选择随 episode 一起写进 sidecar，便于回溯。
 
 默认映射为 `/dev/video8 -> /camera1`、`/dev/video10 -> /camera2`，可在启动时覆盖：
 
@@ -134,7 +136,7 @@ Follower 串口由机器人主机上的 ROS2 hardware plugin 打开。控制来�
 
 在“遥操作”页面右侧填写数据集名称、任务、FPS 和 Episode 参数：
 
-1. 点击“开始录制”。
+1. 在录制面板勾选要录制的话题（默认勾选 `/joint_states`、两个控制器命令和两路 `image_h264`，面板会显示每个话题的实测频率），再点击“开始录制”。
 2. 完成动作后点击“停止并保存”。
 3. 打开“数据管理”检查 Episode、双路视频和质量报告。
 

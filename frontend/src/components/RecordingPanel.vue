@@ -13,11 +13,30 @@
         <label>每轮上限（秒）<input v-model.number="form.episodeTime" :disabled="busy || form.continuous" type="number" min="1" max="3600" /></label>
       </div>
       <label class="continuous-option"><input v-model="form.continuous" type="checkbox" :disabled="busy" />单轮不限时</label>
+
+      <div class="topic-block">
+        <div class="topic-head">
+          <span>录制话题 <small>{{ selectedTopics.length }} 个已选</small></span>
+          <button type="button" class="ghost" :disabled="topicsLoading || busy" @click="refreshTopics">
+            {{ topicsLoading ? "测量中…" : "刷新速率" }}
+          </button>
+        </div>
+        <ul v-if="topicRows.length" class="topic-list">
+          <li v-for="topic in topicRows" :key="topic.name">
+            <label>
+              <input v-model="selectedTopics" type="checkbox" :value="topic.name" :disabled="busy" />
+              <code>{{ topic.name }}</code>
+            </label>
+            <span class="hz" :class="{ silent: topic.hz < 1 }">{{ topic.hz >= 1 ? topic.hz.toFixed(1) + " Hz" : "无数据" }}</span>
+          </li>
+        </ul>
+        <p v-else class="topic-empty">{{ topicsLoading ? "正在测量话题频率…" : topicsError || "没有可录制的话题" }}</p>
+      </div>
       <p v-if="recording.error" class="error">{{ recording.error }}</p>
       <p v-else-if="recording.lastResult === 'saved'" class="saved">已保存 {{ recording.completedEpisodes }} 轮</p>
       <p v-else-if="recording.lastResult === 'discarded'" class="task">当前轮已丢弃，之前已保存的轮次保留</p>
       <p v-else class="workflow-note">采集完成后可在“数据”中审核片段，深度编辑使用 LeRobot Studio。</p>
-      <button class="record" :disabled="!running || busy || !valid" @click="$emit('start', { ...form })"><span>●</span>开始采集任务</button>
+      <button class="record" :disabled="!running || busy || !valid" @click="$emit('start', { ...form, topics: [...selectedTopics] })"><span>●</span>开始采集任务</button>
     </template>
 
     <template v-else>
@@ -44,7 +63,7 @@ import type { RecordingStatus } from "../composables/useWebSocket";
 
 const props = defineProps<{ recording: RecordingStatus; running: boolean; busy: boolean }>();
 const emit = defineEmits<{
-  start: [config: { dataset: string; task: string; plannedEpisodes: number; episodeTime: number; continuous: boolean }];
+  start: [config: { dataset: string; task: string; plannedEpisodes: number; episodeTime: number; continuous: boolean; topics: string[] }];
   next: [];
   begin: [];
   retry: [];
@@ -56,9 +75,51 @@ const form = reactive({ dataset: "so101_dataset", task: "", plannedEpisodes: 10,
 const active = computed(() => ["preparing", "recording", "saving", "ready"].includes(props.recording.state));
 const valid = computed(() => /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(form.dataset)
   && form.task.length > 0
+  && selectedTopics.value.length > 0
   && Number.isInteger(form.plannedEpisodes) && form.plannedEpisodes >= 1 && form.plannedEpisodes <= 1000
   && (form.continuous || (Number.isInteger(form.episodeTime) && form.episodeTime >= 1 && form.episodeTime <= 3600))
 );
+
+// 录制话题：先列出 ROS 话题，再让后端订阅 2 秒测真实频率，录制时只写选中的话题。
+const DEFAULT_RECORD_TOPICS = [
+  "/joint_states",
+  "/arm_position_controller/commands",
+  "/gripper_position_controller/commands",
+  "/camera1/image_h264",
+  "/camera2/image_h264",
+];
+type TopicRow = { name: string; type: string; hz: number };
+const topicRows = ref<TopicRow[]>([]);
+const selectedTopics = ref<string[]>([...DEFAULT_RECORD_TOPICS]);
+const topicsLoading = ref(false);
+const topicsError = ref("");
+
+async function refreshTopics() {
+  if (topicsLoading.value) return;
+  topicsLoading.value = true;
+  topicsError.value = "";
+  try {
+    const listResponse = await fetch("/api/ros/topics");
+    const list = await listResponse.json();
+    if (!list.ok) throw new Error(list.error || "无法获取话题列表");
+    const candidates: { name: string; type: string }[] = (list.topics || []).slice(0, 24);
+    let rates: Record<string, { hz: number }> = {};
+    if (candidates.length > 0) {
+      const names = candidates.map((topic) => topic.name).join(",");
+      const rateResponse = await fetch(`/api/ros/topic-rates?topics=${encodeURIComponent(names)}&seconds=2`);
+      const rateData = await rateResponse.json();
+      if (rateData.ok) rates = rateData.rates || {};
+    }
+    topicRows.value = candidates.map((topic) => ({ ...topic, hz: rates[topic.name]?.hz ?? 0 }));
+    const known = new Set(topicRows.value.map((topic) => topic.name));
+    const kept = selectedTopics.value.filter((name) => known.has(name));
+    selectedTopics.value = kept.length > 0 ? kept : topicRows.value.filter((topic) => topic.hz >= 1).map((topic) => topic.name);
+  } catch (cause) {
+    topicsError.value = cause instanceof Error ? cause.message : String(cause);
+  } finally {
+    topicsLoading.value = false;
+  }
+}
 
 const now = ref(Date.now());
 const stoppedAt = ref<number | null>(null);
@@ -78,6 +139,7 @@ function onEpisodeKey(event: KeyboardEvent) {
 onMounted(() => {
   tickTimer = setInterval(() => { now.value = Date.now(); }, 1000);
   window.addEventListener("keydown", onEpisodeKey);
+  void refreshTopics();
 });
 onBeforeUnmount(() => {
   if (tickTimer) clearInterval(tickTimer);
@@ -127,5 +189,16 @@ button:disabled { cursor: default; opacity: .45; }
 .task, .saved, .error, .workflow-note { overflow-wrap: anywhere; font-size: 10px; line-height: 1.45; }.task { color: #5e6265; }.task b { color: #292b2e; }.saved { color: #258260; }.workflow-note { color: #85898c; }
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }.main-actions { grid-template-columns: .8fr 1.4fr; }
 .discard { color: #55595c; background: #eaebeb; }.retry { color: #6c581e; background: #f7edcf; }.finish { color: #55595c; background: #eaebeb; }.save { color: #fff; background: #f04d52; }.begin { background: #258260; }
+.topic-block { display: grid; gap: 5px; padding: 7px; border: 1px solid #e5e6e6; border-radius: 5px; background: #fbfbfb; }
+.topic-head { display: flex; align-items: center; justify-content: space-between; color: #55595c; font-size: 10px; }
+.topic-head small { color: #85898c; }
+.topic-head .ghost { padding: 3px 7px; border: 1px solid #dcdfe0; border-radius: 4px; color: #55595c; background: #fff; font-size: 9px; }
+.topic-list { display: grid; gap: 3px; max-height: 132px; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+.topic-list li { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.topic-list label { display: flex; align-items: center; gap: 5px; overflow: hidden; }
+.topic-list code { overflow: hidden; color: #3f4448; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.topic-list .hz { flex: none; color: #258260; font: 9px/1 ui-monospace, monospace; }
+.topic-list .hz.silent { color: #b0b4b6; }
+.topic-empty { color: #85898c; font-size: 9px; }
 @keyframes pulse { 50% { opacity: .25; } }
 </style>

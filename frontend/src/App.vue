@@ -398,7 +398,7 @@ async function recordingRequest(endpoint: "start" | "stop" | "cancel" | "next" |
   }
 }
 
-function handleRecordingStart(config: { dataset: string; task: string; plannedEpisodes: number; episodeTime: number; continuous: boolean }) { void recordingRequest("start", config); }
+function handleRecordingStart(config: { dataset: string; task: string; plannedEpisodes: number; episodeTime: number; continuous: boolean; topics: string[] }) { void recordingRequest("start", config); }
 function handleRecordingNext() { void recordingRequest("next"); }
 function handleRecordingBegin() { void recordingRequest("begin"); }
 function handleRecordingRetry() { void recordingRequest("retry"); }

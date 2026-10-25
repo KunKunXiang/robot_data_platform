@@ -64,7 +64,8 @@ async function main() {
     response = await request(metadata.url);
     assert.equal(response.status, 200, await response.clone().text());
     const info = await response.json();
-    assert.equal(info.total_frames, 13);
+    assert.equal(info.fps, 30);
+    assert.equal(info.total_frames, 25);
     assert.ok(info.features['observation.images.camera4_depth']);
     const video = manifest.files.find(f => f.logicalPath.endsWith('.mp4'));
     response = await request(video.url, { headers: { Range: 'bytes=0-31' } });

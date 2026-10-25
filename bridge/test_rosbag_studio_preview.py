@@ -10,11 +10,11 @@ import cv2
 import numpy as np
 import pyarrow.parquet as pq
 import rosbag2_py
-from rclpy.serialization import serialize_message
+from rclpy.serialization import serialize_message, deserialize_message
 from sensor_msgs.msg import CompressedImage, Image, JointState
 from std_msgs.msg import Float64MultiArray
 
-from rosbag_studio_preview import build, colorize_depth, raw_image
+from rosbag_studio_preview import build, colorize_depth, raw_image, frames, reader_for, remux_h264
 
 EPOCH = 1_700_000_000_000_000_000
 
@@ -82,7 +82,16 @@ class PreviewTests(unittest.TestCase):
             for file in (output / 'videos').rglob('*.mp4'):
                 with av.open(str(file)) as video:
                     decoded = list(video.decode(video=0))
-                    self.assertEqual(len(decoded), 13)
+                    if 'camera2' in str(file):
+                        # H264 must keep all original pictures, without making up
+                        # frames to match the numeric preview's 15 FPS grid.
+                        originals = list(frames(root / 'episode_0007', '/camera2/image_h264', 'sensor_msgs/msg/CompressedImage'))
+                        self.assertEqual(len(decoded), len(originals))
+                        for actual, (_, expected) in zip(decoded, originals):
+                            np.testing.assert_array_equal(actual.to_ndarray(format='bgr24'), expected)
+                        self.assertTrue(info['features']['observation.images.camera2']['info']['stream_copy'])
+                    else:
+                        self.assertEqual(len(decoded), 13)
                     self.assertLessEqual(decoded[0].width, 960)
                     if 'camera4_depth' in str(file):
                         self.assertLess(np.mean(decoded[0].to_ndarray(format='bgr24')), 3)
@@ -90,6 +99,37 @@ class PreviewTests(unittest.TestCase):
             source = json.loads((output / 'meta/rosbag_preview.json').read_text())
             self.assertEqual(source['episodes'][0]['source_episode'], 'episode_0007')
             self.assertEqual(source['episodes'][0]['source_start_ns'], EPOCH)
+
+    def test_h264_preserves_capture_timing_and_frame_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original = Path(folder) / 'original'
+            fixture(original)
+            bag = Path(folder) / 'delayed'
+            writer = rosbag2_py.SequentialWriter()
+            writer.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id='mcap'), rosbag2_py.ConverterOptions('cdr', 'cdr'))
+            writer.create_topic(rosbag2_py.TopicMetadata(name='/camera2/image_h264', type='sensor_msgs/msg/CompressedImage', serialization_format='cdr'))
+            source = reader_for(original, ['/camera2/image_h264'])
+            capture_times = [0, 30_000_000, 70_000_000, 120_000_000, 150_000_000]
+            i = 0
+            while source.has_next():
+                _, raw, _ = source.read_next()
+                message = deserialize_message(raw, CompressedImage)
+                capture = EPOCH + capture_times[i]
+                message.header.stamp.sec = capture // 1_000_000_000
+                message.header.stamp.nanosec = capture % 1_000_000_000
+                writer.write('/camera2/image_h264', serialize_message(message), EPOCH + i * 200_000_000 + 10_000_000)
+                i += 1
+            del writer
+            output = Path(folder) / 'native.mp4'
+            _, metadata = remux_h264(bag, '/camera2/image_h264', output, EPOCH)
+            self.assertTrue(metadata['stream_copy'])
+            reference = list(frames(original, '/camera2/image_h264', 'sensor_msgs/msg/CompressedImage'))
+            with av.open(str(output)) as container:
+                decoded = list(container.decode(video=0))
+            self.assertEqual(len(decoded), 5)
+            np.testing.assert_allclose([float(frame.pts * frame.time_base) for frame in decoded], np.array(capture_times) / 1e9, atol=1e-7)
+            for actual, (_, expected) in zip(decoded, reference):
+                np.testing.assert_array_equal(actual.to_ndarray(format='bgr24'), expected)
 
     def test_sqlite_root_and_joint_only(self):
         with tempfile.TemporaryDirectory() as folder:

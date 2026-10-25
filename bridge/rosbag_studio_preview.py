@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Build a disposable Studio preview of ROS 2 bags; never alter source recordings.
 
-Numeric parquet and bounded H264 videos are a viewing cache, not training data.
-All timing uses rosbag receive timestamps on one episode clock. Depth is rendered
+Numeric parquet and browser-playable videos are a viewing cache, not training data.
+Native H264 retains its encoded pictures and capture cadence; other streams use
+the rosbag receive clock. Depth is rendered
 in metres (0..5 m); the original 16/32-bit values remain exclusively in the bag.
 """
 from __future__ import annotations
@@ -217,7 +218,7 @@ def encode_preview(directory, topic, kind, output, grid, fps, target_shape=None)
     try:
         stream = container.add_stream('libx264', rate=fps)
         stream.width, stream.height, stream.pix_fmt = width, height, 'yuv420p'
-        stream.options = {'preset': 'ultrafast', 'crf': '26', 'tune': 'zerolatency'}
+        stream.options = {'preset': 'ultrafast', 'crf': '26', 'tune': 'zerolatency', 'g': str(fps)}
         following = next(source, None)
         for i, stamp in enumerate(grid):
             while following is not None and following[0] <= stamp:
@@ -234,6 +235,73 @@ def encode_preview(directory, topic, kind, output, grid, fps, target_shape=None)
         container.close()
         source.close()
     return [height, width, 3]
+
+
+def remux_h264(directory, topic, output, origin, target_shape=None):
+    """Copy original access units into MP4, keeping order and capture intervals.
+
+    No decoder, encoder or fixed-FPS resampling is involved. If the recording
+    begins mid-GOP, show its first decodable IDR until the next captured frame.
+    """
+    import io
+    output.parent.mkdir(parents=True, exist_ok=True)
+    reader = reader_for(directory, [topic])
+    container = None
+    previous = None
+    stamps = []
+    shape = None
+    pixel_format = 'yuv420p'
+    try:
+        while reader.has_next():
+            _, raw, receive_stamp = reader.read_next()
+            message = deserialize_message(raw, CompressedImage)
+            payload = bytes(message.data)
+            nals = re.split(b'\x00\x00\x00?\x01', payload)
+            keyframe = any(nal and nal[0] & 31 == 5 for nal in nals)
+            if container is None:
+                if not keyframe or not any(nal and nal[0] & 31 == 7 for nal in nals):
+                    continue
+                with av.open(io.BytesIO(payload), format='h264') as probe:
+                    template = probe.streams.video[0]
+                    shape = [template.height, template.width, 3]
+                    if target_shape and list(target_shape) != shape:
+                        raise ValueError(f'{topic}: 原始 H264 分辨率在 Episode 间发生变化')
+                    if template.codec_context.format:
+                        pixel_format = template.codec_context.format.name
+                    container = av.open(str(output), 'w', options={'movflags': '+faststart'})
+                    stream = container.add_stream_from_template(template)
+                    stream.time_base = Fraction(1, 1_000_000_000)
+            capture_stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
+            # Some third-party cameras use another epoch; fall back to the bag clock.
+            if capture_stamp <= 0 or abs(capture_stamp - receive_stamp) > 60_000_000_000:
+                capture_stamp = int(receive_stamp)
+            if stamps and capture_stamp <= stamps[-1]:
+                raise ValueError(f'{topic}: 原始 H264 时间戳不递增，不能安全封装')
+            stamps.append(capture_stamp)
+            packet = av.Packet(payload)
+            packet.pts = packet.dts = 0 if previous is None else max(1, capture_stamp - origin)
+            packet.time_base = Fraction(1, 1_000_000_000)
+            packet.stream = stream
+            packet.is_keyframe = keyframe
+            if previous is not None:
+                if packet.dts <= previous.dts:
+                    raise ValueError(f'{topic}: 原始 H264 时间戳早于 Episode 起点')
+                previous.duration = packet.dts - previous.dts
+                container.mux(previous)
+            previous = packet
+        if previous is None:
+            raise ValueError(f'{topic}: bag 中没有包含 SPS/PPS 的完整 H264 关键帧')
+        period = int(np.median(np.diff(np.asarray(stamps, dtype=np.int64)))) if len(stamps) > 1 else 33_333_333
+        previous.duration = max(1, period)
+        container.mux(previous)
+    finally:
+        if container is not None:
+            container.close()
+    return shape, {
+        'video.fps': round(1_000_000_000 / max(1, period)), 'video.codec': 'h264',
+        'video.pix_fmt': pixel_format, 'video.is_depth_map': False,
+        'stream_copy': True,
+    }
 
 
 def build(root, output, fps):
@@ -297,10 +365,15 @@ def build(root, output, fps):
             emit(f'{directory.name}: 生成 {camera} 预览', episode=index + 1, total=len(paths))
             key = f'observation.images.{camera}'
             relative = f'videos/chunk-{index // 1000:03d}/{key}/episode_{index:06d}.mp4'
-            shape = encode_preview(directory, topic, kind, output / relative, grid, fps,
-                                   feature_specs.get(key, {}).get('shape'))
+            if topic.endswith('/image_h264'):
+                shape, video_info = remux_h264(directory, topic, output / relative, origin,
+                                              feature_specs.get(key, {}).get('shape'))
+            else:
+                shape = encode_preview(directory, topic, kind, output / relative, grid, fps,
+                                       feature_specs.get(key, {}).get('shape'))
+                video_info = {'video.fps': fps, 'video.codec': 'h264', 'video.pix_fmt': 'yuv420p', 'video.is_depth_map': False}
             specs[key] = {'dtype': 'video', 'shape': shape, 'names': ['height', 'width', 'channel'],
-                          'info': {'video.fps': fps, 'video.codec': 'h264', 'video.pix_fmt': 'yuv420p', 'video.is_depth_map': False}}
+                          'info': video_info}
         for key, spec in specs.items():
             if key in feature_specs and spec != feature_specs[key]:
                 raise ValueError(f'{directory.name}: {key} 的结构与其他 Episode 不一致')
@@ -326,7 +399,7 @@ def build(root, output, fps):
     (meta / 'episodes.jsonl').write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in episode_rows))
     (meta / 'tasks.jsonl').write_text(''.join(json.dumps({'task_index': i, 'task': task}, ensure_ascii=False) + '\n' for i, task in enumerate(tasks)))
     (meta / 'rosbag_preview.json').write_text(json.dumps({'version': PREVIEW_VERSION, 'episodes': provenance,
-        'depth_display_range_metres': [0, 5], 'sampling': 'bag receive clock; nearest state, previous command; videos hold last image, first image before stream starts',
+        'depth_display_range_metres': [0, 5], 'sampling': 'bag receive clock; nearest state, previous command; H264 keeps original access units and capture cadence, holding the first decodable IDR before the next frame; other videos hold last image',
         'training_export': False}, ensure_ascii=False, indent=2))
     emit('ROS 2 bag 预览已就绪', episodes=len(paths), frames=total)
 
@@ -335,7 +408,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--input', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
-    parser.add_argument('--fps', type=int, default=15)
+    parser.add_argument('--fps', type=int, default=30)
     args = parser.parse_args()
     if not 1 <= args.fps <= 30:
         parser.error('fps must be 1..30')

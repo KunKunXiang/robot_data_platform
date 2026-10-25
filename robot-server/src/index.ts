@@ -11,6 +11,7 @@ import { execSync, execFile, execFileSync, spawn, ChildProcess } from "child_pro
 import { RobotBridge, BridgeMessage } from "./robotBridge";
 import { BagRecorderProcess } from "./bagRecorder";
 import { StudioRosbagPreview } from "./studioRosbag";
+import { TopicRateMonitor } from "./topicRateMonitor";
 import { MJPEGStreamManager } from "./streams";
 import { RtcGateway } from "./rtcGateway";
 import { CameraBridgeMessage, GStreamerCameraBridge } from "./gstreamerCameraBridge";
@@ -3547,7 +3548,8 @@ app.post("/api/training/jobs/:job/resume", (req, res) => {
   }).catch((error) => res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) }));
 });
 
-// 录制前的话题发现：先列话题，再单独测频率（订阅 2 秒），避免一次请求等太久。
+// Topic discovery is separate from a shared, continuously sampled one-second rate window.
+const topicRateMonitor = new TopicRateMonitor(ROS_PYTHON_PATH, path.join(BRIDGE_DIR, "topic_rates.py"));
 const ROS_TOPIC_IGNORE = new Set(["/parameter_events", "/rosout", "/rosout_agg", "/tf_static", "/clock"]);
 const isTopicName = (topic: string): boolean => topic.startsWith("/")
   && [...topic].every((character) => character === "/" || /[0-9A-Za-z_]/.test(character));
@@ -3581,24 +3583,12 @@ app.get("/api/ros/topic-rates", (req, res) => {
     res.status(400).json({ ok: false, error: "需要 topics 参数" });
     return;
   }
-  const seconds = Math.min(5, Math.max(1, Number(req.query.seconds) || 2));
-  const script = path.join(BRIDGE_DIR, "topic_rates.py");
-  execFile(ROS_PYTHON_PATH, [script, ...topics, "--seconds", String(seconds)],
-    { timeout: (seconds + 8) * 1000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) {
-        res.status(503).json({
-          ok: false,
-          error: stderr.trim().split("\n").pop() || error.message,
-        });
-        return;
-      }
-      const lastLine = stdout.trim().split("\n").pop() || "{}";
-      try {
-        res.json({ ok: true, seconds, rates: JSON.parse(lastLine) });
-      } catch {
-        res.status(503).json({ ok: false, error: "无法解析频率输出" });
-      }
-    });
+  try {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, ...topicRateMonitor.read(topics) });
+  } catch (error) {
+    res.status(503).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+  }
 });
 
 app.post("/api/recording/start", (req, res) => {
@@ -4449,6 +4439,7 @@ function shutdown(): void {
   if (recorder) recorder.stop();
   for (const child of trainingProcesses.values()) child.kill("SIGTERM");
   for (const child of evaluationProcesses.values()) child.kill("SIGTERM");
+  topicRateMonitor.close();
   if (controlDisconnectTimer) clearTimeout(controlDisconnectTimer);
   for (const client of clients) client.close();
   controlClientUsers.clear();

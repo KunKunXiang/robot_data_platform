@@ -56,7 +56,7 @@ cd ~/robot_data_platform
 
 该脚本不会启动机械臂驱动和 ROS2 控制桥，服务端以 `DATA_ONLY=1` 运行，遥操作与实机录制不可用，其余数据能力不变。
 
-Robot Server 通过 `/cameraN/preview/compressed`（640×360、约 20 Hz）接收预览；录制 ROS bag 使用 `/cameraN/image_h264`（4K H264，双路约 8 MB/s，实测满 30 Hz）。raw 720p 双路需要 165 MB/s，实测会掉到 23~25 Hz，因此不再作为默认录制源。
+Robot Server 通过 `/cameraN/preview/compressed` 接收预览：camera1/2 是 GMSL 双目（640×360、约 20 Hz），camera3/4 是两路 USB 相机（MJPG 直转，约 9 Hz）。录制 ROS bag 时 camera1/2 用 `/cameraN/image_h264`（4K H264，双路约 8 MB/s，实测满 30 Hz），camera3/4 用 `/cameraN/image_raw/compressed`（MJPG 原样，约 260 KB/帧）。raw 720p 双路需要 165 MB/s，实测会掉到 23~25 Hz，因此不再作为默认录制源。
 
 录制面板会列出当前 ROS 话题并订阅 2 秒测量实际频率，勾选后只把这些话题写入 bag；选择随 episode 一起写进 sidecar，便于回溯。
 

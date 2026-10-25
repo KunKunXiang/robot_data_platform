@@ -87,6 +87,8 @@ const DEFAULT_RECORD_TOPICS = [
   "/gripper_position_controller/commands",
   "/camera1/image_h264",
   "/camera2/image_h264",
+  "/camera3/image_raw/compressed",
+  "/camera4/image_raw/compressed",
 ];
 type TopicRow = { name: string; type: string; hz: number };
 const topicRows = ref<TopicRow[]>([]);

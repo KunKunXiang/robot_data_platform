@@ -36,6 +36,11 @@ CAMERA1_TOPIC = "/camera1/image_raw"
 CAMERA2_TOPIC = "/camera2/image_raw"
 # 4K H264 录制：raw 720p 双路 165 MB/s 会掉帧，H264 双路约 8 MB/s 满 30 Hz。
 H264_CAMERA_TOPICS = ("/camera1/image_h264", "/camera2/image_h264")
+# USB 备用视角：相机直接输出 MJPG，按 JPEG 存储，转换时再解码。
+EXTRA_CAMERA_TOPICS = {
+    "/camera3/image_raw/compressed": "camera3",
+    "/camera4/image_raw/compressed": "camera4",
+}
 STATE_TOPIC = "/joint_states"
 ARM_COMMAND_TOPIC = "/arm_position_controller/commands"
 GRIPPER_COMMAND_TOPIC = "/gripper_position_controller/commands"
@@ -187,6 +192,10 @@ def read_episode(path: Path, camera_source: str = "auto"
         raise ValueError(f"missing or incompatible topics: {', '.join(missing)}")
 
     data: dict[str, Any] = {"camera1": [], "camera2": [], "state": [], "arm_command": [], "gripper_command": []}
+    optional = {topic: key for topic, key in EXTRA_CAMERA_TOPICS.items()
+                if topic_types.get(topic) == "sensor_msgs/msg/CompressedImage"}
+    for key in optional.values():
+        data[key] = []
     h264_payloads: dict[str, list[bytes]] = {cameras[0]: [], cameras[1]: []}
     while reader.has_next():
         topic, raw, timestamp = reader.read_next()
@@ -197,6 +206,9 @@ def read_episode(path: Path, camera_source: str = "auto"
                 h264_payloads[topic].append(bytes(deserialize_message(raw, CompressedImage).data))
             else:
                 data[key].append(Timed(timestamp, image_from_message(deserialize_message(raw, Image))))
+        elif topic in optional:
+            data[optional[topic]].append(
+                Timed(timestamp, bytes(deserialize_message(raw, CompressedImage).data)))
         elif topic == STATE_TOPIC:
             value = fixed_joint_state(deserialize_message(raw, JointState))
             if value is not None:
@@ -266,13 +278,15 @@ def task_for_episode(path: Path, fallback: str) -> str:
         return fallback
 
 
-def features(shape: tuple[int, ...]) -> dict[str, dict[str, Any]]:
-    return {
+def features(shape: tuple[int, ...], camera_keys: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    spec: dict[str, dict[str, Any]] = {
         "observation.state": {"dtype": "float32", "shape": (6,), "names": JOINT_NAMES},
         "action": {"dtype": "float32", "shape": (6,), "names": JOINT_NAMES},
-        "observation.images.camera1": {"dtype": "video", "shape": shape, "names": ["height", "width", "channel"]},
-        "observation.images.camera2": {"dtype": "video", "shape": shape, "names": ["height", "width", "channel"]},
     }
+    for key in camera_keys:
+        spec[f"observation.images.{key}"] = {
+            "dtype": "video", "shape": shape, "names": ["height", "width", "channel"]}
+    return spec
 
 
 def main() -> None:
@@ -332,6 +346,9 @@ def main() -> None:
             if end <= start:
                 raise ValueError(f"{episode_path.name}: streams have no overlapping interval")
             skipped = {"camera1": 0, "camera2": 0, "state": 0, "arm_command": 0, "gripper_command": 0, "stereo_pair": 0}
+            for key in ("camera3", "camera4"):
+                if key in streams:
+                    skipped[key] = 0
             frames = []
             for timestamp in range(start, end + 1, period):
                 camera1 = camera_sample(streams["camera1"], videos.get("camera1"), timestamp, image_limit, image_size)
@@ -355,20 +372,49 @@ def main() -> None:
                         skipped[name] += 1
                     continue
                 action = np.asarray([*arm.value, gripper.value], dtype=np.float32)
-                frames.append((camera1.value, camera2.value, state.value, action))
+                record = {"camera1": camera1.value, "camera2": camera2.value,
+                          "state": state.value, "action": action}
+                extra_ok = True
+                for key in ("camera3", "camera4"):
+                    if key not in streams:
+                        continue
+                    sample = nearest(streams[key], timestamp, image_limit)
+                    if sample is None:
+                        skipped[key] += 1
+                        extra_ok = False
+                        break
+                    image = cv2.imdecode(np.frombuffer(sample.value, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if image is None:
+                        skipped[key] += 1
+                        extra_ok = False
+                        break
+                    if image_size is not None:
+                        image = cv2.resize(image, image_size, interpolation=cv2.INTER_AREA)
+                    record[key] = image
+                if not extra_ok:
+                    continue
+                frames.append(record)
             for video in videos.values():
                 video.close()
             report = {"episode": episode_path.name, "duration_s": round((end - start) / 1e9, 3), "frames": len(frames), "skipped": skipped}
             reports.append(report)
             if not frames:
                 continue
+            camera_keys = tuple(key for key in ("camera1", "camera2", "camera3", "camera4") if key in frames[0])
             if dataset is None and not args.dry_run:
                 assert args.output is not None
-                dataset = create_dataset(repo_id=args.repo_id, fps=args.fps, root=args.output, robot_type="so101_follower", features=features(frames[0][0].shape), streaming_encoding=True)
+                dataset = create_dataset(
+                    repo_id=args.repo_id, fps=args.fps, root=args.output,
+                    robot_type="so101_follower",
+                    features=features(frames[0]["camera1"].shape, camera_keys),
+                    streaming_encoding=True)
             if dataset is not None:
                 task = task_for_episode(episode_path, args.task)
-                for camera1, camera2, state, action in frames:
-                    dataset.add_frame({"observation.state": state, "action": action, "observation.images.camera1": cv2.cvtColor(camera1, cv2.COLOR_BGR2RGB), "observation.images.camera2": cv2.cvtColor(camera2, cv2.COLOR_BGR2RGB), "task": task})
+                for record in frames:
+                    frame = {"observation.state": record["state"], "action": record["action"], "task": task}
+                    for key in camera_keys:
+                        frame[f"observation.images.{key}"] = cv2.cvtColor(record[key], cv2.COLOR_BGR2RGB)
+                    dataset.add_frame(frame)
                 dataset.save_episode(parallel_encoding=True)
         if dataset is not None:
             finalize_dataset(dataset)

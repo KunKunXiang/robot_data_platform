@@ -105,7 +105,7 @@ const BAG_CAMERA_TOPICS = new Set([
 ]);
 // 录制默认走 4K H264：raw 720p 双路 165 MB/s 会掉到 23~25 Hz，H264 8 MB/s 实测满 30 Hz。
 const BAG_CAMERA_RECORD_TOPICS = (process.env.BAG_CAMERA_RECORD_TOPICS
-    || "/camera1/image_h264,/camera2/image_h264").split(",").map((topic) => topic.trim()).filter(Boolean);
+    || "/camera1/image_h264,/camera2/image_h264,/camera3/image_raw/compressed,/camera4/image_raw/compressed").split(",").map((topic) => topic.trim()).filter(Boolean);
 const BAG_RECORD_TOPICS = [...new Set([
         ...configuredBagTopics.filter((topic) => !BAG_CAMERA_TOPICS.has(topic)),
         ...BAG_CAMERA_RECORD_TOPICS,
@@ -665,12 +665,17 @@ let camera2CaptureAt = 0;
 let camera2Error = null;
 let camera2Metrics = {};
 let latestCamera2Frame = null;
+// USB 备用视角（camera3 / camera4），只做预览转发，不参与录制就绪判断。
+let latestCamera3Frame = null;
+let latestCamera4Frame = null;
+let camera3LastFrameAt = 0;
+let camera4LastFrameAt = 0;
 let camera2LocalFrameAt = 0;
 function handleRosCameraFrame(msg) {
     if (!ENABLE_CAMERA || !USE_ROS_CAMERA || msg.type !== "camera_frame")
         return false;
     const camera = Number(msg.camera);
-    if (!Number.isInteger(camera) || camera < 1 || camera > 2 || typeof msg.data !== "string")
+    if (!Number.isInteger(camera) || camera < 1 || camera > 4 || typeof msg.data !== "string")
         return false;
     let jpeg;
     try {
@@ -699,6 +704,14 @@ function handleRosCameraFrame(msg) {
         latestCamera2Frame = jpeg;
         camera2LocalFrameAt = now;
         camera2Metrics = { ...camera2Metrics, source: "ros", topic: "/camera2/preview/compressed" };
+    }
+    else if (camera === 3) {
+        camera3LastFrameAt = now;
+        latestCamera3Frame = jpeg;
+    }
+    else if (camera === 4) {
+        camera4LastFrameAt = now;
+        latestCamera4Frame = jpeg;
     }
     streamManager.updateFrame(camera === 1 ? "camera" : `camera${camera}`, jpeg);
     broadcastBinaryFrame(camera, ts, jpeg);

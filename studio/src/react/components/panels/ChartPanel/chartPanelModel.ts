@@ -79,6 +79,12 @@ export function sampleNumericColumn(
   return sampled;
 }
 
+/** uPlot treats null as a gap; NaN/Infinity poison its automatic Y range. */
+export function toPlotSeries(values: Float64Array): Float64Array | (number | null)[] {
+  if (values.every(Number.isFinite)) return values;
+  return Array.from(values, (value) => Number.isFinite(value) ? value : null);
+}
+
 export function sampleTimestamps(timestamps: number[], stride: number): Float64Array {
   if (stride <= 1) return Float64Array.from(timestamps);
   const totalPoints = Math.ceil(timestamps.length / stride);
@@ -275,7 +281,7 @@ export function buildAggregatePreparedData(
   const { selectedSeriesIds, showAction, showState, getStrokeColor, stateLabel, actionLabel } =
     input;
 
-  const seriesDataArrays: Float64Array[] = [];
+  const seriesDataArrays: Array<Float64Array | (number | null)[]> = [];
   const seriesMeta: Array<ChartSeriesMeta | null> = [null];
   const seriesConfigs: uPlot.Series[] = [{}];
 
@@ -291,14 +297,14 @@ export function buildAggregatePreparedData(
     const isState = dim.kind === 'state';
     const seriesLabel = `${isState ? stateLabel : actionLabel}: ${dim.featureKey} / ${dim.jointName}`;
 
-    seriesDataArrays.push(arr);
+    seriesDataArrays.push(toPlotSeries(arr));
     seriesConfigs.push({
       label: seriesLabel,
       stroke: () => getStrokeColor(dim.id, baseColor),
       width: isState ? 1.25 : 1.5,
       dash: isState ? [] : ACTION_DASH,
       points: { show: false },
-      spanGaps: true,
+      spanGaps: false,
     });
     seriesMeta.push({
       id: dim.id,

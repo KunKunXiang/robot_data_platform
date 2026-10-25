@@ -8,7 +8,7 @@ import { useLeRobotData, useLeRobotPlayback } from '../../../../contexts/LeRobot
 import { useTheme } from '../../../../contexts/ThemeContext';
 import { getAxisColors, getCssVarHsl, getLerobotRoot } from '../../../../lib/chartTheme';
 import { computeTooltipPlacement, type TooltipPlacementState } from '@/core';
-import { ACTION_DASH, findClosestIndexInSortedArray, type ChartDataCore } from '../chartPanelModel';
+import { ACTION_DASH, findClosestIndexInSortedArray, toPlotSeries, type ChartDataCore } from '../chartPanelModel';
 import { SPLIT_CHART_SYNC_KEY } from '@/core';
 
 /** 与 ChartPanel 一致：双击时把 Y 轴恢复为自动范围；X 由 uPlot 内置 dblclick 恢复 */
@@ -88,7 +88,7 @@ export const SplitJointMiniPlot = React.memo(function SplitJointMiniPlot({
     const chartEl = chartRef.current;
     if (!chartEl) return;
 
-    const data: uPlot.AlignedData = [core.simplifiedTimestamps];
+    const data: [Float64Array, ...(Float64Array | (number | null)[])[]] = [core.simplifiedTimestamps];
     const series: uPlot.Series[] = [{}];
     const ySeriesInfo: YSeriesInfo[] = [];
     const baseColor = core.jointColorMap[jointName] ?? '#94a3b8';
@@ -100,7 +100,7 @@ export const SplitJointMiniPlot = React.memo(function SplitJointMiniPlot({
       if (!arr) continue;
 
       const isState = dim.kind === 'state';
-      data.push(arr);
+      data.push(toPlotSeries(arr));
       ySeriesInfo.push({ kind: dim.kind, featureKey: dim.featureKey });
       series.push({
         label: `${isState ? stateLabel : actionLabel}: ${dim.featureKey}`,
@@ -108,7 +108,7 @@ export const SplitJointMiniPlot = React.memo(function SplitJointMiniPlot({
         width: isState ? 1.25 : 1.5,
         dash: isState ? [] : ACTION_DASH,
         points: { show: false },
-        spanGaps: true,
+        spanGaps: false,
       });
     }
 
@@ -151,7 +151,7 @@ export const SplitJointMiniPlot = React.memo(function SplitJointMiniPlot({
         const info = ySeriesInfo[si - 1];
         const yArr = u.data[si] as ArrayLike<number> | undefined;
         const raw = yArr?.[idx];
-        const yv = raw !== undefined && Number.isFinite(Number(raw)) ? Number(raw) : undefined;
+        const yv = raw != null && Number.isFinite(Number(raw)) ? Number(raw) : undefined;
         const abbr = info.kind === 'action' ? actionAbbr : stateAbbr;
         lines.push(`${abbr} ${info.featureKey}: ${formatHoverY(yv)}`);
       }

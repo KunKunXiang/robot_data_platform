@@ -423,7 +423,7 @@ const ChartPanelContent: React.FC<ChartPanelProps> = ({ params }) => {
         const meta = preparedData.seriesMeta[si];
         if (!meta) continue;
         const yData = pu.data[si] as number[] | Float64Array | undefined;
-        const yVal = Number(yData?.[pointIdx]);
+        const yVal = Number(yData?.[pointIdx] ?? Number.NaN);
         if (!Number.isFinite(yVal)) continue;
         const yPx = pu.valToPos(yVal, 'y');
         if (!Number.isFinite(yPx)) continue;
@@ -450,7 +450,7 @@ const ChartPanelContent: React.FC<ChartPanelProps> = ({ params }) => {
       const previous = focusedSeriesRef.current;
       if (previous && best && previous.seriesIdx !== best.seriesIdx) {
         const prevData = pu.data[previous.seriesIdx] as number[] | Float64Array | undefined;
-        const prevYVal = Number(prevData?.[pointIdx]);
+        const prevYVal = Number(prevData?.[pointIdx] ?? Number.NaN);
         if (Number.isFinite(prevYVal)) {
           const prevYPx = pu.valToPos(prevYVal, 'y');
           if (Number.isFinite(prevYPx)) {
@@ -666,7 +666,7 @@ const ChartPanelContent: React.FC<ChartPanelProps> = ({ params }) => {
         const row = dom.jointRows.get(meta.id);
         if (!row) continue;
         const yArr = pu.data[si] as number[] | Float64Array | undefined;
-        const yVal = Number(yArr?.[pointIdx]);
+        const yVal = Number(yArr?.[pointIdx] ?? Number.NaN);
         row.valueEl.textContent = formatNumber(yVal);
       }
 

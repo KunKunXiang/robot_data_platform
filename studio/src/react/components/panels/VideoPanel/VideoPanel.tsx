@@ -25,7 +25,7 @@ interface VideoPanelProps {
  */
 const VideoPanelContent: React.FC<VideoPanelProps> = ({ params }) => {
   const { t } = useTranslation();
-  const { info, dataLoader, subscribeFrameIndex } = useLeRobotData();
+  const { info, dataLoader, subscribeFrameIndex, subscribePlaybackState } = useLeRobotData();
   const { selectedEpisodeIndex } = useLeRobotSelection();
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -59,6 +59,9 @@ const VideoPanelContent: React.FC<VideoPanelProps> = ({ params }) => {
   const lastSeekTimeRef = useRef<number>(0);
   const requestTokenRef = useRef(0);
   const mountedRef = useRef(true);
+  /** 最近一次播放状态：播放时用浏览器原生解码，暂停/拖动时才逐帧 seek */
+  const playbackStateRef = useRef<{ isPlaying: boolean; speed: number }>({ isPlaying: false, speed: 1 });
+  const lastFrameIndexRef = useRef(0);
 
   const featureKey = params?.featureKey || 'observation.images.up';
 
@@ -281,35 +284,79 @@ const VideoPanelContent: React.FC<VideoPanelProps> = ({ params }) => {
     };
   }, []);
 
+  const seekToFrame = useCallback((frameIndex: number, maxTime?: number) => {
+    const video = videoRef.current;
+    const range = episodeRangeRef.current;
+    if (!video || !range) return;
+    const fps = info?.fps ?? 30;
+    const target = Math.max(range.start, Math.min(range.start + frameIndex / fps, range.end));
+    if (maxTime === undefined || Math.abs(video.currentTime - target) > maxTime) {
+      video.currentTime = target;
+    }
+  }, [info]);
+
   /**
-   * 帧同步 - 纯 seek，零开销
+   * 播放状态：播放时交给浏览器原生解码（4K 每秒 30 次 seek 跟不上），
+   * 暂停或拖动时才把视频精确对齐到帧号。
+   */
+  useEffect(() => {
+    if (!subscribePlaybackState) return;
+
+    const unsubscribe = subscribePlaybackState(({ isPlaying, speed }) => {
+      playbackStateRef.current = { isPlaying, speed };
+      const video = videoRef.current;
+      if (!video) return;
+      const rate = Math.min(4, Math.max(0.1, speed || 1));
+      if (video.playbackRate !== rate) video.playbackRate = rate;
+
+      if (!isPlaying) {
+        if (!video.paused) video.pause();
+        seekToFrame(lastFrameIndexRef.current, 0.02);
+        return;
+      }
+      if (!episodeRangeRef.current) return;
+      // 起播前先对齐，避免从拖动位置直接播出去。
+      seekToFrame(lastFrameIndexRef.current, 0.05);
+      void video.play().catch(() => undefined);
+    });
+
+    return unsubscribe;
+  }, [subscribePlaybackState, seekToFrame]);
+
+  /**
+   * 帧同步：播放中只纠正大偏差，其余交给原生播放。
    */
   useEffect(() => {
     if (!hasVideo || !episodeRangeRef.current) return;
 
     const unsubscribe = subscribeFrameIndex((frameIndex) => {
+      lastFrameIndexRef.current = frameIndex;
       const video = videoRef.current;
       const range = episodeRangeRef.current;
 
       if (!video || !range || video.readyState < 2) return;
 
-      const fps = info?.fps ?? 30;
-      const targetTime = Math.max(range.start, Math.min(range.start + frameIndex / fps, range.end));
+      if (playbackStateRef.current.isPlaying) {
+        if (video.paused) void video.play().catch(() => undefined);
+        // 帧号与视频时间都由墙钟驱动，正常情况下偏差在一帧以内；
+        // 只有换段、循环或明显掉队时才 seek 一次。
+        seekToFrame(frameIndex, 0.25);
+        return;
+      }
 
-      // 节流
+      if (!video.paused) video.pause();
       const now = Date.now();
       if (now - lastSeekTimeRef.current < 16) return;
-
-      // Seek
-      const timeDiff = Math.abs(video.currentTime - targetTime);
-      if (timeDiff > 0.033) {
+      const fps = info?.fps ?? 30;
+      const targetTime = Math.max(range.start, Math.min(range.start + frameIndex / fps, range.end));
+      if (Math.abs(video.currentTime - targetTime) > 0.033) {
         video.currentTime = targetTime;
         lastSeekTimeRef.current = now;
       }
     });
 
     return unsubscribe;
-  }, [hasVideo, info, subscribeFrameIndex]);
+  }, [hasVideo, info, subscribeFrameIndex, seekToFrame]);
 
   return (
     <div className="group relative flex h-full w-full items-center justify-center overflow-hidden bg-black">

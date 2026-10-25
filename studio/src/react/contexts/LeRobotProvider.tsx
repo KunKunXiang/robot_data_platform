@@ -22,6 +22,8 @@ import {
   LeRobotUiContext,
   LeRobotSubtaskContext,
   type FrameIndexSubscriber,
+  type PlaybackState,
+  type PlaybackStateSubscriber,
   type TrimPreviewHandlers,
 } from './LeRobotContext';
 import { useSubtaskAnnotation } from './useSubtaskAnnotation';
@@ -181,6 +183,8 @@ export const LeRobotDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
   // 高性能播放：使用ref存储帧索引，避免触发React渲染
   const frameIndexRef = useRef(0);
   const frameSubscribersRef = useRef<Set<FrameIndexSubscriber>>(new Set());
+  const playbackStateSubscribersRef = useRef<Set<PlaybackStateSubscriber>>(new Set());
+  const playbackStateRef = useRef<PlaybackState>({ isPlaying: false, speed: 1 });
   const selectEpisodeRef = useRef<(episodeIndex: number) => Promise<boolean>>(async () => false);
   const shouldHoldAtEpisodeEndRef = useRef<() => boolean>(() => false);
   const onNaturalEndRef = useRef<() => void>(() => undefined);
@@ -282,6 +286,32 @@ export const LeRobotDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
           ? trimRanges.get(selectedEpisodeIndex)
           : undefined,
   });
+
+  // 视频面板据此决定用原生播放还是逐帧 seek；走订阅而不是 context 值，
+  // 避免每帧推进一步帧号时把面板一起重渲染。
+  playbackStateRef.current = { isPlaying, speed: playbackSpeed };
+
+  const subscribePlaybackState = useCallback((callback: PlaybackStateSubscriber) => {
+    playbackStateSubscribersRef.current.add(callback);
+    queueMicrotask(() => {
+      if (!playbackStateSubscribersRef.current.has(callback)) return;
+      callback(playbackStateRef.current);
+    });
+    return () => {
+      playbackStateSubscribersRef.current.delete(callback);
+    };
+  }, []);
+
+  useEffect(() => {
+    const state: PlaybackState = { isPlaying, speed: playbackSpeed };
+    playbackStateSubscribersRef.current.forEach((callback) => {
+      try {
+        callback(state);
+      } catch (error) {
+        console.error('Playback state subscriber error:', error);
+      }
+    });
+  }, [isPlaying, playbackSpeed]);
 
   const reset = useCallback(async () => {
     // 清理旧资源，回到欢迎页；bump generation 使在途 initialize 失效
@@ -673,6 +703,7 @@ export const LeRobotDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
       subscribeFeature,
       unsubscribeFeature,
       subscribeFrameIndex,
+      subscribePlaybackState,
       getFrameIndex,
       dataLoader,
       imageService,
@@ -694,6 +725,7 @@ export const LeRobotDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
       subscribeFeature,
       unsubscribeFeature,
       subscribeFrameIndex,
+      subscribePlaybackState,
       getFrameIndex,
       dataLoader,
       imageService,

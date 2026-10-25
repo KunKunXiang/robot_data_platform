@@ -17,6 +17,10 @@ import type { PendingSubtaskRange } from './useSubtaskAnnotation';
 // 帧索引订阅者回调类型
 export type FrameIndexSubscriber = (frameIndex: number) => void;
 
+/** 播放状态（是否播放中、倍速），仅供需要同步 <video> 的组件使用 */
+export type PlaybackState = { isPlaying: boolean; speed: number };
+export type PlaybackStateSubscriber = (state: PlaybackState) => void;
+
 /** RawPanel 等仅需数据与订阅的组件使用，避免播放状态变化触发重渲染 */
 export interface LeRobotDataContextType {
   info: LeRobotInfo | null;
@@ -26,6 +30,8 @@ export interface LeRobotDataContextType {
   subscribeFeature: (featureName: string) => Promise<void>;
   unsubscribeFeature: (featureName: string) => void;
   subscribeFrameIndex: (callback: FrameIndexSubscriber) => () => void;
+  /** 播放状态订阅：同样不触发 React 渲染，供视频面板决定原生播放还是逐帧 seek */
+  subscribePlaybackState: (callback: PlaybackStateSubscriber) => () => void;
   getFrameIndex: () => number;
   dataLoader: LeRobotDataLoader | null;
   /** Isolated per LeRobotDataProvider; never use the deprecated module singleton in UI code. */

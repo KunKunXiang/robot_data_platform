@@ -18,13 +18,9 @@
 import * as Comlink from 'comlink';
 import init, { readParquet } from 'parquet-wasm';
 import { tableFromIPC, Vector } from 'apache-arrow';
-import type { ParquetImageWorkerAPI } from '@/core';
-import {
-  detectImageColumns,
-  mimeTypeForImageFormat,
-  renderTiffDepthPreview,
-  sniffImageFormat,
-} from '@/core';
+import type { DepthPreviewRange, ParquetImageWorkerAPI } from '@/core';
+import { detectImageColumns } from '@/core';
+import { encodedImageToBitmap as encodedBytesToImageBitmap } from '../utils/encodedImageBlob';
 
 let wasmInitialized = false;
 let wasmInitPromise: Promise<void> | null = null;
@@ -189,7 +185,8 @@ self.onmessage = async (event: MessageEvent) => {
 
   // 新消息：按需取 ImageBitmap（无需预加载），Worker 侧 LRU + lookahead 缓解解码抖动
   if (type === 'get-frame-bitmap') {
-    const { column, relRow, startRow, reqId } = event.data as {
+    const { column, relRow, startRow, reqId, depthRange } = event.data as {
+      depthRange?: DepthPreviewRange;
       column: string;
       relRow: number;
       startRow: number;
@@ -208,7 +205,7 @@ self.onmessage = async (event: MessageEvent) => {
         return;
       }
 
-      const key = `${column}:${relRow}`;
+      const key = `${column}:${startRow + relRow}:${depthRange?.join(',') ?? 'auto'}`;
       let bitmap = lruGet(key);
       if (!bitmap) {
         const bytes = extractImageBytes(vector.get(startRow + relRow));
@@ -216,7 +213,7 @@ self.onmessage = async (event: MessageEvent) => {
           self.postMessage({ type: 'frame-bitmap-miss', reqId, reason: 'no-bytes' });
           return;
         }
-        bitmap = await encodedBytesToImageBitmap(bytes);
+        bitmap = await encodedBytesToImageBitmap(bytes, depthRange);
         // 注意：transfer 后 bitmap 所有权移交主线程，这里不再保留在 LRU 中（避免 detached 引用）
       } else {
         // 命中 LRU：直接转移（转移后从 LRU 移除，下次命中时需要重新解码）
@@ -228,7 +225,7 @@ self.onmessage = async (event: MessageEvent) => {
       (self as any).postMessage({ type: 'frame-bitmap', reqId, bitmap }, [bitmap]);
 
       // 触发 lookahead 预解码（不阻塞当前响应）
-      scheduleLookahead(column, relRow, startRow, vector);
+      scheduleLookahead(column, relRow, startRow, vector, depthRange);
     } catch (err) {
       self.postMessage({
         type: 'frame-bitmap-error',
@@ -253,6 +250,7 @@ function scheduleLookahead(
   fromRelRow: number,
   startRow: number,
   vector: Vector,
+  depthRange?: DepthPreviewRange,
 ): void {
   const token = ++lookaheadToken;
   // Fire-and-forget: schedule as microtask burst; each iteration yields to event loop.
@@ -260,12 +258,12 @@ function scheduleLookahead(
     for (let i = 1; i <= LOOKAHEAD_FRAMES; i++) {
       if (token !== lookaheadToken) return;
       const relRow = fromRelRow + i;
-      const key = `${column}:${relRow}`;
+      const key = `${column}:${startRow + relRow}:${depthRange?.join(',') ?? 'auto'}`;
       if (decodedLru.has(key)) continue;
       try {
         const bytes = extractImageBytes(vector.get(startRow + relRow));
         if (!bytes) continue;
-        const bitmap = await encodedBytesToImageBitmap(bytes);
+        const bitmap = await encodedBytesToImageBitmap(bytes, depthRange);
         if (token !== lookaheadToken) {
           try {
             bitmap.close();
@@ -329,29 +327,6 @@ function extractImageBytes(val: unknown): Uint8Array | null {
   }
 
   return null;
-}
-
-/**
- * 返回一份**独立 ArrayBuffer**（非 SharedArrayBuffer 视图）的字节副本，
- * 避免 Arrow 内部可能的 SharedArrayBuffer 与 Blob/ImageBitmap 的类型不兼容。
- */
-function copyBytesToAB(src: Uint8Array): ArrayBuffer {
-  const buf = new ArrayBuffer(src.byteLength);
-  new Uint8Array(buf).set(src);
-  return buf;
-}
-
-async function encodedBytesToImageBitmap(bytes: Uint8Array): Promise<ImageBitmap> {
-  const format = sniffImageFormat(bytes);
-  if (format === 'tiff') {
-    const preview = renderTiffDepthPreview(bytes);
-    const imageData = new ImageData(preview.width, preview.height);
-    imageData.data.set(preview.rgba);
-    return createImageBitmap(imageData);
-  }
-  return createImageBitmap(
-    new Blob([copyBytesToAB(bytes)], { type: mimeTypeForImageFormat(format) }),
-  );
 }
 
 // Comlink API（保留用于按需/首帧加载兼容）

@@ -17,7 +17,7 @@
 import type { DataSource } from '../datasource/dataSources';
 import type { Remote } from 'comlink';
 import { createParquetImageWorker, terminateWorker } from '../workers/workerManager';
-import type { ParquetImageWorkerAPI } from '@/core';
+import type { DepthPreviewRange, ParquetImageWorkerAPI } from '@/core';
 import { encodedImageToBlob } from '../utils/encodedImageBlob';
 
 // ─────────────────────────────────────────────
@@ -263,6 +263,7 @@ export class ParquetImageServiceImpl {
     column: string,
     relRow: number,
     startRow: number,
+    depthRange?: DepthPreviewRange,
   ): Promise<ImageBitmap | null> {
     if (this.disposed) return null;
     if (!this.rawWorker) return null;
@@ -275,6 +276,7 @@ export class ParquetImageServiceImpl {
 
     this.rawWorker.postMessage({
       type: 'get-frame-bitmap',
+      depthRange,
       column,
       relRow,
       startRow,
@@ -307,10 +309,15 @@ export class ParquetImageServiceImpl {
   // 按需加载（Comlink，回退路径）
   // ─────────────────────────────────────────────
 
-  async getImageUrl(filePath: string, column: string, rowIndex: number): Promise<string> {
+  async getImageUrl(
+    filePath: string,
+    column: string,
+    rowIndex: number,
+    depthRange?: DepthPreviewRange,
+  ): Promise<string> {
     this.assertActive();
     const requestVersion = this.dataSourceVersion;
-    const cacheKey = `${filePath}:${column}:${rowIndex}`;
+    const cacheKey = `${filePath}:${column}:${rowIndex}:${depthRange?.join(',') ?? 'auto'}`;
 
     const cached = this.blobUrlCache.get(cacheKey);
     if (cached) {
@@ -337,7 +344,7 @@ export class ParquetImageServiceImpl {
       await this.ensureWorkerHasColumn(worker, filePath, column);
 
       const imageData = await worker.getImageCached(column, rowIndex);
-      const blob = await encodedImageToBlob(new Uint8Array(imageData));
+      const blob = await encodedImageToBlob(new Uint8Array(imageData), depthRange);
       const url = URL.createObjectURL(blob);
       this.addToBlobCache(cacheKey, url);
       return url;
@@ -357,9 +364,10 @@ export class ParquetImageServiceImpl {
     column: string,
     relativeRowIndex: number,
     episodeStartRow: number,
+    depthRange?: DepthPreviewRange,
   ): Promise<string> {
     const absoluteRowIndex = episodeStartRow + relativeRowIndex;
-    return this.getImageUrl(filePath, column, absoluteRowIndex);
+    return this.getImageUrl(filePath, column, absoluteRowIndex, depthRange);
   }
 
   async getImageFrameBytes(

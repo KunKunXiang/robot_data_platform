@@ -352,6 +352,27 @@ so101_act_v1/
 
 审核信息只写入 `.lerobot-web/reviews.json`，不会改写原始 Parquet 或视频。
 
+### 深度图显示
+
+LeRobot 数据集中的 16 位单通道 PNG 和 TIFF 深度图会先读取完整整数值，再生成伪彩色显示，避免浏览器按普通 PNG 显示时把毫米深度压成接近黑色。零值保持黑色，JPEG、RGB PNG 和普通 8 位 PNG 沿用原来的显示方式。
+
+可在 `meta/info.json` 的深度 feature 中设置显示范围；例如当前工作区最远约 1.5 米时：
+
+```json
+"observation.images.depth": {
+  "dtype": "image",
+  "shape": [720, 1280, 1],
+  "info": {
+    "is_depth_map": true,
+    "depth_unit": "mm",
+    "preview_range_m": [0.1, 1.5]
+  }
+}
+```
+
+此设置只控制配色，画面角落会显示米单位的范围，不修改原始毫米深度，也不按显示范围过滤数据。未设置时，按非零深度范围自动着色。已经编码成 MP4 的 `depth_preview` 使用生成时的配色，不会随此设置改变。
+
+
 ## 导出通过审核的片段
 
 「数据选集」页除了发布清单，还可以把已通过审核的 Episode 导出成一个新的 LeRobot v3 数据集：

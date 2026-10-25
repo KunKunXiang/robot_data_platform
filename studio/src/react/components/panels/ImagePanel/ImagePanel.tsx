@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLeRobotData, useLeRobotSelection } from '../../../contexts/LeRobotContext';
-import { buildMediaDebugMetadata, isDepthMapFeature } from '@/core';
+import { buildMediaDebugMetadata, isDepthMapFeature, getDepthPreviewRange } from '@/core';
 import { getFirstVisualFeatureName } from '@/core';
 import { MediaDebugOverlay } from '../Common/MediaDebugOverlay';
 
@@ -126,7 +126,12 @@ export const ImagePanel: React.FC<ImagePanelProps> = ({ params }) => {
 
           // ── 优先走 Worker 的按需 ImageBitmap 零拷贝通道 ──
           try {
-            const bitmap = await service.getFrameBitmap(key, frameIndex, pathResult.startRow);
+            const bitmap = await service.getFrameBitmap(
+              key,
+              frameIndex,
+              pathResult.startRow,
+              getDepthPreviewRange(currentInfo.features[key]),
+            );
             if (bitmap !== null) {
               const isStillCurrent =
                 mountedRef.current &&
@@ -160,6 +165,7 @@ export const ImagePanel: React.FC<ImagePanelProps> = ({ params }) => {
               key,
               Math.max(0, frameIndex),
               pathResult.startRow,
+              getDepthPreviewRange(currentInfo.features[key]),
             );
 
             const isStillCurrent =
@@ -276,14 +282,22 @@ export const ImagePanel: React.FC<ImagePanelProps> = ({ params }) => {
     [featureKey, imageDimensions, info],
   );
 
+  const displayRange = getDepthPreviewRange(info?.features?.[featureKey]);
+  const displayScale = info?.features?.[featureKey]?.info?.depth_unit === 'm' ? 1 : 1000;
   return (
     <div className="group relative flex h-full w-full items-center justify-center overflow-hidden bg-black">
       <MediaDebugOverlay metadata={debugMetadata} translationPrefix="panels.image.debug" />
 
+      {displayRange && (
+        <output className="absolute bottom-2 left-2 z-10 rounded bg-black/60 px-2 py-1 text-xs text-white">
+          {displayRange[0] / displayScale}–{displayRange[1] / displayScale} m
+        </output>
+      )}
       {/* canvas 始终保留，帧更新直接 drawImage，无 React 渲染 */}
       <canvas
         ref={canvasRef}
         data-feature-key={featureKey}
+        data-depth-preview-range={displayRange?.join(',')}
         data-depth-map={isDepthMapFeature(info?.features?.[featureKey]) ? 'true' : 'false'}
         className="h-full w-full object-contain"
         style={{

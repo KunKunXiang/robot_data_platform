@@ -1,5 +1,8 @@
 import {
   mimeTypeForImageFormat,
+  isGrayscale16Png,
+  renderPngDepthPreview,
+  type DepthPreviewRange,
   renderTiffDepthPreview,
   sniffImageFormat,
   type DepthPreview,
@@ -17,10 +20,16 @@ function imageDataFromPreview(preview: DepthPreview): ImageData {
   return imageData;
 }
 
-export async function encodedImageToBlob(bytes: Uint8Array): Promise<Blob> {
+export async function encodedImageToBlob(
+  bytes: Uint8Array,
+  range?: DepthPreviewRange,
+): Promise<Blob> {
   const format = sniffImageFormat(bytes);
-  if (format === 'tiff') {
-    const preview = renderTiffDepthPreview(bytes);
+  if (format === 'tiff' || isGrayscale16Png(bytes)) {
+    const preview =
+      format === 'tiff'
+        ? renderTiffDepthPreview(bytes, range)
+        : renderPngDepthPreview(bytes, range);
     const canvas = document.createElement('canvas');
     canvas.width = preview.width;
     canvas.height = preview.height;
@@ -40,10 +49,17 @@ export async function encodedImageToBlob(bytes: Uint8Array): Promise<Blob> {
   return new Blob([copyBytes(bytes)], { type: mimeTypeForImageFormat(format) });
 }
 
-export async function encodedImageToBitmap(bytes: Uint8Array): Promise<ImageBitmap> {
+export async function encodedImageToBitmap(
+  bytes: Uint8Array,
+  range?: DepthPreviewRange,
+): Promise<ImageBitmap> {
   const format = sniffImageFormat(bytes);
-  if (format === 'tiff') {
-    return createImageBitmap(imageDataFromPreview(renderTiffDepthPreview(bytes)));
+  if (format === 'tiff' || isGrayscale16Png(bytes)) {
+    const preview =
+      format === 'tiff'
+        ? renderTiffDepthPreview(bytes, range)
+        : renderPngDepthPreview(bytes, range);
+    return createImageBitmap(imageDataFromPreview(preview));
   }
   return createImageBitmap(await encodedImageToBlob(bytes));
 }

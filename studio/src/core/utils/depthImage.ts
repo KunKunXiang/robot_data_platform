@@ -1,4 +1,9 @@
+import { unzlibSync } from 'fflate';
+
 export type SniffedImageFormat = 'jpeg' | 'png' | 'tiff' | 'webp';
+
+/** Native depth units, e.g. millimeters for uint16 images. */
+export type DepthPreviewRange = readonly [number, number];
 
 export interface GrayscaleTiff {
   width: number;
@@ -72,6 +77,89 @@ export function mimeTypeForImageFormat(format: SniffedImageFormat | null): strin
   if (format === 'tiff') return 'image/tiff';
   if (format === 'webp') return 'image/webp';
   return 'image/jpeg';
+}
+
+export function isGrayscale16Png(bytes: Uint8Array): boolean {
+  return (
+    sniffImageFormat(bytes) === 'png' &&
+    bytes.length >= 33 &&
+    bytes[12] === 73 &&
+    bytes[13] === 72 &&
+    bytes[14] === 68 &&
+    bytes[15] === 82 &&
+    bytes[24] === 16 &&
+    bytes[25] === 0
+  );
+}
+
+/** Decode 16-bit grayscale PNG before browsers reduce it to 8-bit display RGB. */
+export function decodeGrayscale16Png(bytes: Uint8Array): {
+  width: number;
+  height: number;
+  pixels: Uint16Array;
+} {
+  if (!isGrayscale16Png(bytes)) throw new Error('Expected a 16-bit grayscale PNG');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const width = view.getUint32(16),
+    height = view.getUint32(20);
+  if (!width || !height || width * height > 64 * 1024 * 1024) {
+    throw new Error('Invalid depth PNG dimensions');
+  }
+  if (bytes[26] !== 0 || bytes[27] !== 0 || bytes[28] !== 0) {
+    throw new Error('Unsupported depth PNG compression, filter, or interlace method');
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (let offset = 8; offset + 12 <= bytes.length;) {
+    const length = view.getUint32(offset);
+    if (offset + 12 + length > bytes.length) throw new Error('Truncated depth PNG chunk');
+    const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
+    if (type === 'IDAT') {
+      const chunk = bytes.subarray(offset + 8, offset + 8 + length);
+      chunks.push(chunk);
+      total += length;
+    }
+    offset += length + 12;
+    if (type === 'IEND') break;
+  }
+  if (!total) throw new Error('Depth PNG has no image data');
+  const compressed = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    compressed.set(chunk, offset);
+    offset += chunk.length;
+  }
+  const scanlines = unzlibSync(compressed);
+  const stride = width * 2;
+  if (scanlines.length !== (stride + 1) * height)
+    throw new Error('Invalid depth PNG scanline size');
+  const decoded = new Uint8Array(stride * height);
+  for (let y = 0; y < height; y++) {
+    const source = y * (stride + 1),
+      row = y * stride;
+    const filter = scanlines[source];
+    if (filter > 4) throw new Error('Unsupported depth PNG row filter');
+    for (let x = 0; x < stride; x++) {
+      const left = x >= 2 ? decoded[row + x - 2] : 0;
+      const above = y ? decoded[row - stride + x] : 0;
+      const upperLeft = y && x >= 2 ? decoded[row - stride + x - 2] : 0;
+      let predictor = 0;
+      if (filter === 1) predictor = left;
+      else if (filter === 2) predictor = above;
+      else if (filter === 3) predictor = Math.floor((left + above) / 2);
+      else if (filter === 4) {
+        const p = left + above - upperLeft;
+        const a = Math.abs(p - left),
+          b = Math.abs(p - above),
+          c = Math.abs(p - upperLeft);
+        predictor = a <= b && a <= c ? left : b <= c ? above : upperLeft;
+      }
+      decoded[row + x] = (scanlines[source + 1 + x] + predictor) & 255;
+    }
+  }
+  const pixels = new Uint16Array(width * height);
+  for (let i = 0; i < pixels.length; i++) pixels[i] = (decoded[i * 2] << 8) | decoded[i * 2 + 1];
+  return { width, height, pixels };
 }
 
 function u16(bytes: Uint8Array, offset: number, littleEndian: boolean): number {
@@ -210,6 +298,7 @@ export function colorizeUint16Depth(
   pixels: Uint16Array,
   width: number,
   height: number,
+  range?: DepthPreviewRange,
 ): DepthPreview {
   let min = 0xffff;
   let max = 0;
@@ -218,6 +307,17 @@ export function colorizeUint16Depth(
     if (value === 0) continue;
     if (value < min) min = value;
     if (value > max) max = value;
+  }
+  if (range) {
+    if (
+      !Number.isFinite(range[0]) ||
+      !Number.isFinite(range[1]) ||
+      range[0] < 0 ||
+      range[1] <= range[0]
+    ) {
+      throw new Error('Invalid depth preview range');
+    }
+    [min, max] = range;
   }
   const span = Math.max(1, max - min);
   const rgba = new Uint8ClampedArray(width * height * 4);
@@ -238,9 +338,14 @@ export function colorizeUint16Depth(
 }
 
 /** Decode official 16-bit depth TIFF into a false-color preview for playback. */
-export function renderTiffDepthPreview(bytes: Uint8Array): DepthPreview {
+export function renderTiffDepthPreview(bytes: Uint8Array, range?: DepthPreviewRange): DepthPreview {
   const tiff = decodeUncompressedGrayscaleTiff(bytes);
-  return colorizeUint16Depth(tiff.pixels, tiff.width, tiff.height);
+  return colorizeUint16Depth(tiff.pixels, tiff.width, tiff.height, range);
+}
+
+export function renderPngDepthPreview(bytes: Uint8Array, range?: DepthPreviewRange): DepthPreview {
+  const png = decodeGrayscale16Png(bytes);
+  return colorizeUint16Depth(png.pixels, png.width, png.height, range);
 }
 
 export function isDepthMapFeature(
@@ -249,4 +354,27 @@ export function isDepthMapFeature(
   if (!feature) return false;
   if (feature.dtype === 'depth') return true;
   return feature.info?.is_depth_map === true;
+}
+
+/** Optional dataset-scoped display range; never clips or rewrites source depth. */
+export function getDepthPreviewRange(
+  feature:
+    | {
+        dtype?: string;
+        info?: Record<string, unknown>;
+      }
+    | undefined,
+): DepthPreviewRange | undefined {
+  if (!isDepthMapFeature(feature)) return undefined;
+  const range = feature?.info?.preview_range_m;
+  if (
+    !Array.isArray(range) ||
+    range.length !== 2 ||
+    !range.every((value) => typeof value === 'number' && Number.isFinite(value)) ||
+    range[0] < 0 ||
+    range[1] <= range[0]
+  )
+    return undefined;
+  const scale = feature?.info?.depth_unit === 'm' ? 1 : 1000;
+  return [range[0] * scale, range[1] * scale];
 }

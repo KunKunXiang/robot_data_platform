@@ -4160,6 +4160,12 @@ app.post("/api/start", async (req, res) => {
         res.status(400).json({ ok: false, error: "FPS 必须是 1-60 之间的整数" });
         return;
     }
+    if (!USE_ROS2_CONTROL) {
+        // 驱动侧的急停是锁存的：开始控制前先显式解除，避免上一次急停后无法动作。
+        await releaseDriverTorque(false).catch((error) => {
+            console.warn("[Control] 解除驱动急停失败:", error instanceof Error ? error.message : String(error));
+        });
+    }
     if (hardwareReleased) {
         try {
             if (USE_ROS2_CONTROL) {
@@ -4276,9 +4282,9 @@ app.post("/api/stop", (req, res) => {
     }
     res.json({ ok: true });
 });
-function releaseDriverTorque() {
+function releaseDriverTorque(engage = true) {
     return new Promise((resolve, reject) => {
-        (0, child_process_1.execFile)("ros2", ["topic", "pub", "--once", "/so101/estop", "std_msgs/msg/Bool", "{data: true}"], { timeout: 5000, maxBuffer: 1024 * 1024 }, (error, _stdout, stderr) => {
+        (0, child_process_1.execFile)("ros2", ["topic", "pub", "--once", "/so101/estop", "std_msgs/msg/Bool", `{data: ${engage}}`], { timeout: 5000, maxBuffer: 1024 * 1024 }, (error, _stdout, stderr) => {
             if (error) {
                 reject(new Error(stderr.trim().split("\n").pop() || error.message));
                 return;

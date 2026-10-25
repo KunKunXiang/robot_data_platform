@@ -41,7 +41,7 @@ cd ~/so101_hardware_cpp
 脚本会完成以下操作：
 
 1. 构建并加载当前机械臂适配器、描述包和 Web bridge。
-2. 启动 `ros2_control`、控制器和 Web bridge。
+2. 启动 `so101_driver` 轻量驱动（直接读写 Feetech 总线，发布 `/joint_states`、订阅两个命令话题）和 Web bridge。
 3. 检查 Node.js、前端和采集依赖，并按需增量构建。
 4. 自动生成或复用局域网 HTTPS 证书。
 5. 启动托管网页、API、WebSocket 和 WebRTC 的 Robot Server。
@@ -54,7 +54,7 @@ cd ~/robot_data_platform
 ./start_data_platform.sh
 ```
 
-该脚本不会启动 `ros2_control`、控制器和 ROS2 控制桥，服务端以 `DATA_ONLY=1` 运行，遥操作与实机录制不可用，其余数据能力不变。
+该脚本不会启动机械臂驱动和 ROS2 控制桥，服务端以 `DATA_ONLY=1` 运行，遥操作与实机录制不可用，其余数据能力不变。
 
 Robot Server 通过 `/cameraN/preview/compressed`（640×360、约 20 Hz）接收预览；录制 ROS bag 使用 `/cameraN/image_h264`（4K H264，双路约 8 MB/s，实测满 30 Hz）。raw 720p 双路需要 165 MB/s，实测会掉到 23~25 Hz，因此不再作为默认录制源。
 
@@ -343,7 +343,7 @@ scripts/                       依赖安装和证书工具
 start_robot.sh                 本机一键启动
 start_data_platform.sh         仅数据平台启动（不接机械臂）
 start_wifi_robot.sh            局域网 HTTPS 一键启动
-../ros2_ws/src/so101_hardware/ SO-101 ros2_control hardware plugin
+../ros2_ws/src/so101_hardware/ SO-101 驱动（so101_driver 轻量节点 + ros2_control 插件）
 ../ros2_ws/src/robot_web_ros_bridge/   网页与 ROS2 控制桥
 ../start.sh                    完整 ROS2 + 网页启动入口
 ```

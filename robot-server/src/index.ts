@@ -28,6 +28,8 @@ const DATASET_EXPORT_SCRIPT = path.join(BRIDGE_DIR, "dataset_export.py");
 const PYTHON_PATH = process.env.PYTHON_PATH || "python3";
 const ROS_PYTHON_PATH = process.env.ROS_PYTHON_PATH || "/usr/bin/python3.10";
 const CONTROL_PYTHON_PATH = PYTHON_PATH;
+// 轻量驱动（so101_driver）直接占用串口，此时不能再调用 controller_manager。
+const USE_ROS2_CONTROL = process.env.USE_ROS2_CONTROL !== "0";
 const LOCAL_ROS_BRIDGE = path.resolve(__dirname, "../../../ros2_ws/install/robot_web_ros_bridge/lib/robot_web_ros_bridge/web_ros_bridge");
 const ROS_BRIDGE_COMMAND = process.env.ROS_BRIDGE_COMMAND || (fs.existsSync(LOCAL_ROS_BRIDGE) ? LOCAL_ROS_BRIDGE : "ros2");
 const ROS_BRIDGE_ARGS = (process.env.ROS_BRIDGE_ARGS ?? (ROS_BRIDGE_COMMAND === "ros2" ? "run robot_web_ros_bridge web_ros_bridge" : "")).split(/\s+/).filter(Boolean);
@@ -3957,8 +3959,10 @@ app.post("/api/start", async (req, res) => {
 
   if (hardwareReleased) {
     try {
-      if (hardwareNeedsActivation) await setHardwareComponentState("active");
-      await setManualControllersActive();
+      if (USE_ROS2_CONTROL) {
+        if (hardwareNeedsActivation) await setHardwareComponentState("active");
+        await setManualControllersActive();
+      }
       hardwareReleased = false;
       hardwareNeedsActivation = false;
     } catch (error) {
@@ -4078,8 +4082,36 @@ app.post("/api/stop", (req, res) => {
   res.json({ ok: true });
 });
 
+function releaseDriverTorque(): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile("ros2", ["topic", "pub", "--once", "/so101/estop", "std_msgs/msg/Bool", "{data: true}"],
+      { timeout: 5_000, maxBuffer: 1024 * 1024 }, (error, _stdout, stderr) => {
+        if (error) {
+          reject(new Error(stderr.trim().split("\n").pop() || error.message));
+          return;
+        }
+        resolve();
+      });
+  });
+}
+
 app.post("/api/emergency-release", async (_req, res) => {
   stopTeleop();
+  if (!USE_ROS2_CONTROL) {
+    try {
+      await releaseDriverTorque();
+      hardwareReleased = true;
+      hardwareNeedsActivation = false;
+      broadcastControl({ type: "status", running: false });
+      res.json({ ok: true, released: true, method: "driver_estop" });
+    } catch (error) {
+      res.status(503).json({
+        ok: false,
+        error: "急停失败: " + (error instanceof Error ? error.message : String(error)),
+      });
+    }
+    return;
+  }
   let directError: Error | null = null;
   try {
     // The direct command is the emergency action. Do it before asking ROS to
@@ -4107,9 +4139,11 @@ app.post("/api/emergency-release", async (_req, res) => {
 
   // Release has already been sent. Keep ROS cleanup asynchronous so service
   // discovery delays can never delay the emergency-stop response.
-  void setHardwareComponentState("inactive").catch((error) => {
-    console.warn(`[Emergency] ROS lifecycle cleanup failed after direct release: ${error instanceof Error ? error.message : String(error)}`);
-  });
+  if (USE_ROS2_CONTROL) {
+    void setHardwareComponentState("inactive").catch((error) => {
+      console.warn(`[Emergency] ROS lifecycle cleanup failed after direct release: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
 });
 
 // 状态查询

@@ -43,6 +43,10 @@
 
 ![数据管理：查看数据集、采集段数、审核状态并进入 Studio 预览](./docs/images/datasets.png)
 
+进入 Studio 后，左侧选择 Episode，上方同步查看多路相机，下方对照控制指令与实际关节反馈；拖动底部时间轴可以定位到某个动作，检查画面和曲线是否同步。
+
+![Studio 数据管理与回放：左侧切换 Episode，上方四路视频，下方显示动作和关节曲线及原始消息，底部拖动时间轴](./docs/images/dataset-studio.png)
+
 训练时，将整个数据集目录（`episode_xxxx/` 及同名 `.json` 任务信息）复制到训练电脑，再转换为 LeRobot 格式；`.lerobot-web/` 是网页缓存，无需一起传输。转换工具见 [ROS bag 转 LeRobot ACT 数据集](docs/ROSBAG_TO_ACT.md)。
 
 ## 系统结构

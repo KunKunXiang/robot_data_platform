@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
   const browser = await chromium.launch({ headless: true, ...(process.env.CHROMIUM_EXECUTABLE ? { executablePath: process.env.CHROMIUM_EXECUTABLE } : {}), args: ['--no-sandbox'] });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
-    const starts = [], recordings = [];
+    const starts = [], recordings = [], ratePolls = [];
+    const topicNames = ['/arm_position_controller/commands', '/camera1/image_h264', '/camera1/preview/compressed', '/camera2/image_h264', '/camera2/preview/compressed', '/camera3/image_raw/compressed', '/camera3/preview/compressed', '/camera4/image_raw/compressed', '/camera4/preview/compressed', '/gripper_position_controller/commands', '/joint_states', '/left/calibration/image_raw', '/left/camera_info', '/right/calibration/image_raw', '/right/camera_info', '/so101/estop'];
     let failStart = true;
     const joints = ['shoulder_pan','shoulder_lift','elbow_flex','wrist_flex','wrist_roll','gripper'];
     const calibration = Object.fromEntries(joints.map((key, i) => [key, { id: i + 1, drive_mode: 0, homing_offset: 0, range_min: 0, range_max: 4095 }]));
@@ -46,7 +47,11 @@ const assert = require('node:assert/strict');
       else if (url.pathname === '/api/ports') body = { ok: true, ports: ['/dev/test'] };
       else if (url.pathname === '/api/cameras') body = { ok: true, cameras: [], detected: [] };
       else if (url.pathname === '/api/self-check') body = { server: { ok: true }, follower: { portPresent: true, calibrationValid: true }, cameras: [] };
-      else if (url.pathname === '/api/ros/topics') body = { ok: true, topics: [] };
+      else if (url.pathname === '/api/ros/topics') body = { ok: true, topics: topicNames.map(name => ({ name, type: name.includes('camera_info') ? 'sensor_msgs/msg/CameraInfo' : name.includes('image') || name.includes('preview') ? 'sensor_msgs/msg/CompressedImage' : 'std_msgs/msg/Float64MultiArray' })) };
+      else if (url.pathname === '/api/ros/topic-rates') {
+        ratePolls.push({ at: Date.now(), seconds: url.searchParams.get('seconds') });
+        body = { ok: true, seconds: 1, rates: Object.fromEntries(topicNames.map(name => [name, { hz: name.includes('commands') || name.includes('estop') ? 0 : name === '/joint_states' ? 59.5 : 30 }])) };
+      }
       else if (url.pathname.startsWith('/api/calibration/leader/')) body = { ok: true, calibration };
       else if (url.pathname === '/api/start') {
         starts.push(request.postDataJSON());
@@ -55,6 +60,41 @@ const assert = require('node:assert/strict');
       await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
     });
     await page.goto(process.env.HOME_WORKFLOW_BASE_URL || 'http://127.0.0.1:45311');
+    await page.getByRole('button', { name: '展开机械臂连接', exact: true }).click();
+    await page.getByRole('button', { name: '展开数据录制', exact: true }).click();
+    await page.locator('.topic-option').first().waitFor();
+    assert.equal(await page.getByRole('button', { name: '刷新速率', exact: true }).count(), 0);
+    assert.equal(await page.locator('.topic-group').count(), 4);
+    assert.equal(await page.locator('.topic-path').count(), 16);
+    const centre = page.getByRole('region', { name: '实时可视化', exact: true });
+    // Sections with an aria-label are landmarks in this console.
+    const expandedWidth = (await centre.boundingBox()).width;
+    // 展开的面板浮在画面层上方：两者的水平范围必须重叠，且中心区域不变窄。
+    const centreBox = await centre.boundingBox();
+    const recorderBox = await page.locator('#recording-panel').boundingBox();
+    assert.ok(recorderBox.x < centreBox.x + centreBox.width && recorderBox.x + recorderBox.width > centreBox.x, 'opened panel overlays the live visualization');
+    await page.getByPlaceholder('so101_pick_cube').fill('so101_ui_preserved');
+    const search = page.getByRole('searchbox', { name: '搜索录制话题' });
+    await search.fill('gripper');
+    assert.equal(await page.locator('.topic-path').count(), 1);
+    const checkbox = page.getByRole('checkbox', { name: '/gripper_position_controller/commands', exact: true });
+    await checkbox.uncheck();
+    await page.getByRole('button', { name: '收起数据录制', exact: true }).click();
+    await page.getByRole('button', { name: '收起机械臂连接', exact: true }).click();
+    assert.ok(Math.abs((await centre.boundingBox()).width - expandedWidth) <= 1, 'collapsing sidebars must not reflow the live visualization');
+    await page.getByRole('button', { name: '展开数据录制', exact: true }).click();
+    assert.equal(await page.getByPlaceholder('so101_pick_cube').inputValue(), 'so101_ui_preserved');
+    assert.equal(await search.inputValue(), 'gripper');
+    assert.equal(await checkbox.isChecked(), false, 'collapsed sidebars keep topic selection');
+    await checkbox.check();
+    await search.fill('');
+    const paths = await page.locator('.topic-path').evaluateAll(elements => elements.map(element => ({ name: element.textContent, width: element.clientWidth, scroll: element.scrollWidth, overflow: getComputedStyle(element).textOverflow, whiteSpace: getComputedStyle(element).whiteSpace })));
+    assert.ok(paths.every(item => item.scroll <= item.width + 1 && item.overflow !== 'ellipsis' && item.whiteSpace === 'normal'), JSON.stringify(paths));
+    if (process.env.TOPIC_UI_SCREENSHOT) await page.locator('.recording-panel').screenshot({ path: process.env.TOPIC_UI_SCREENSHOT });
+    await page.waitForTimeout(2200);
+    assert.ok(ratePolls.length >= 2);
+    assert.ok(ratePolls.every(poll => poll.seconds === '1'));
+    await page.getByRole('button', { name: '展开机械臂连接', exact: true }).click();
     const start = page.getByRole('button', { name: '启动遥操作', exact: true });
     await start.waitFor();
     assert.equal(await page.getByText('从臂编号', { exact: true }).count(), 0);
@@ -85,8 +125,11 @@ const assert = require('node:assert/strict');
     assert.ok(await record.isEnabled());
     await record.click();
     assert.equal(recordings.length, 1);
-    assert.equal(recordings[0].topics.length, 7, 'topic scan must preserve waiting subscriptions');
+    assert.equal(recordings[0].topics.length, 9, 'topic scan must preserve waiting subscriptions (left/right camera_info are recorded by default)');
     assert.ok(await page.getByText('可录制', { exact: true }).isVisible());
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mobilePaths = await page.locator('.topic-path').evaluateAll(elements => elements.map(element => ({ width: element.clientWidth, scroll: element.scrollWidth })));
+    assert.ok(mobilePaths.every(item => item.scroll <= item.width + 1), 'topic paths fit a narrow screen');
     console.log('Home workflow: removed fields, chooser on start with user activation, cancel/failure/retry, recording enabled without teleop and without publishers OK');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

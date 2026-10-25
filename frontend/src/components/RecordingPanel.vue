@@ -14,24 +14,32 @@
       </div>
       <label class="continuous-option"><input v-model="form.continuous" type="checkbox" :disabled="busy" />单轮不限时</label>
 
-      <div class="topic-block">
+      <section class="topic-block" aria-label="录制话题选择">
         <div class="topic-head">
-          <span>录制话题 <small>{{ selectedTopics.length }} 个已选</small></span>
-          <button type="button" class="ghost" :disabled="topicsLoading || busy" @click="refreshTopics">
-            {{ topicsLoading ? "测量中…" : "刷新速率" }}
-          </button>
+          <div class="topic-heading"><span>录制话题</span><span class="topic-count">已选 {{ selectedTopics.length }}</span></div>
+          <span class="topic-auto"><i aria-hidden="true"></i>每秒更新</span>
         </div>
-        <ul v-if="topicRows.length" class="topic-list">
-          <li v-for="topic in topicRows" :key="topic.name">
-            <label>
-              <input v-model="selectedTopics" type="checkbox" :value="topic.name" :disabled="busy" />
-              <code>{{ topic.name }}</code>
-            </label>
-            <span class="hz" :class="{ silent: topic.hz < 1 }">{{ topic.hz >= 1 ? topic.hz.toFixed(1) + " Hz" : "等待数据" }}</span>
-          </li>
-        </ul>
-        <p v-else class="topic-empty">{{ topicsLoading ? "正在测量话题频率…" : topicsError || "没有可录制的话题" }}</p>
-      </div>
+        <div class="topic-search">
+          <Search aria-hidden="true" />
+          <input v-model="topicQuery" type="search" placeholder="搜索话题名称或用途" aria-label="搜索录制话题" />
+        </div>
+        <div v-if="topicGroups.length" class="topic-list">
+          <section v-for="group in topicGroups" :key="group.id" class="topic-group" :aria-label="group.label">
+            <div class="topic-group-heading"><h3>{{ group.label }}</h3><span>{{ group.selected }} / {{ group.rows.length }} 已选</span></div>
+            <div class="topic-options">
+              <label v-for="topic in group.rows" :key="topic.name" class="topic-option" :class="{ selected: selectedTopics.includes(topic.name) }">
+                <input v-model="selectedTopics" type="checkbox" :value="topic.name" :disabled="busy" :aria-label="topic.name" />
+                <span class="topic-copy">
+                  <span class="topic-option-head"><strong>{{ topicTitle(topic.name) }}</strong><span class="topic-rate" :class="{ silent: topic.hz < 1 }"><i aria-hidden="true"></i>{{ topic.hz >= 1 ? topic.hz.toFixed(1) + " Hz" : "等待数据" }}</span></span>
+                  <code class="topic-path" :title="topic.type || topic.name">{{ topic.name }}</code>
+                </span>
+              </label>
+            </div>
+          </section>
+        </div>
+        <p v-else class="topic-empty">{{ topicQuery ? "没有匹配的话题，试试其他关键词" : topicsLoading ? "正在扫描话题并测量频率…" : topicsError || "暂未发现 ROS 话题" }}</p>
+        <p v-if="topicsError && topicRows.length" class="topic-update-error">速率更新失败，已保留当前选择</p>
+      </section>
       <p v-if="recording.error" class="error">{{ recording.error }}</p>
       <p v-else-if="recording.lastResult === 'saved'" class="saved">已保存 {{ recording.completedEpisodes }} 轮</p>
       <p v-else-if="recording.lastResult === 'discarded'" class="task">当前轮已丢弃，之前已保存的轮次保留</p>
@@ -59,6 +67,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { Search } from "@element-plus/icons-vue";
 import type { RecordingStatus } from "../composables/useWebSocket";
 
 const props = defineProps<{ recording: RecordingStatus; busy: boolean }>();
@@ -80,7 +89,7 @@ const valid = computed(() => /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(form.datas
   && (form.continuous || (Number.isInteger(form.episodeTime) && form.episodeTime >= 1 && form.episodeTime <= 3600))
 );
 
-// 录制话题：先列出 ROS 话题，再让后端订阅 2 秒测真实频率，录制时只写选中的话题。
+// Discover topics periodically; poll the shared one-second rate window every second.
 const DEFAULT_RECORD_TOPICS = [
   "/joint_states",
   "/arm_position_controller/commands",
@@ -89,6 +98,9 @@ const DEFAULT_RECORD_TOPICS = [
   "/camera2/image_h264",
   "/camera3/image_raw/compressed",
   "/camera4/image_raw/compressed",
+  // 双目相机内参由 camera_tools 发布，回放/转换时用于去畸变，默认一起录制。
+  "/left/camera_info",
+  "/right/camera_info",
 ];
 type TopicRow = { name: string; type: string; hz: number };
 const topicRows = ref<TopicRow[]>([]);
@@ -96,21 +108,71 @@ const selectedTopics = ref<string[]>([...DEFAULT_RECORD_TOPICS]);
 const topicsLoading = ref(false);
 const topicsError = ref("");
 
+const topicQuery = ref("");
+const topicGroupDefinitions = [
+  { id: "capture", label: "相机数据" },
+  { id: "control", label: "关节与控制" },
+  { id: "preview", label: "预览画面" },
+  { id: "other", label: "标定与状态" },
+];
+
+function topicGroup(topic: TopicRow): string {
+  if (topic.name.includes("/preview/")) return "preview";
+  if (topic.name === "/joint_states" || topic.name.endsWith("/commands")) return "control";
+  if (!topic.name.includes("/calibration/") && (topic.type.endsWith("/Image") || topic.type.endsWith("/CompressedImage") || /^\/camera\d+\/image/.test(topic.name))) return "capture";
+  return "other";
+}
+
+function topicTitle(name: string): string {
+  const known: Record<string, string> = {
+    "/joint_states": "关节状态反馈",
+    "/arm_position_controller/commands": "机械臂控制指令",
+    "/gripper_position_controller/commands": "夹爪控制指令",
+    "/so101/estop": "急停状态",
+  };
+  if (known[name]) return known[name];
+  const camera = /^\/camera(\d+)\//.exec(name);
+  if (camera) {
+    const kind = name.includes("/preview/") ? "预览画面" : name.includes("depth") ? "深度图像" : name.endsWith("/image_h264") ? "H264 视频" : name.endsWith("/compressed") ? "压缩图像" : "原始图像";
+    return `相机 ${camera[1]} · ${kind}`;
+  }
+  const side = name.startsWith("/left/") ? "左目" : name.startsWith("/right/") ? "右目" : "";
+  if (side && name.endsWith("/camera_info")) return `${side} · 相机参数`;
+  if (side && name.includes("/calibration/")) return `${side} · 标定图像`;
+  return "其他话题";
+}
+
+const topicGroups = computed(() => {
+  const query = topicQuery.value.trim().toLowerCase();
+  const rows = topicRows.value.filter((topic) => !query || `${topic.name} ${topicTitle(topic.name)}`.toLowerCase().includes(query));
+  const selected = new Set(selectedTopics.value);
+  return topicGroupDefinitions.map((group) => {
+    const grouped = rows.filter((topic) => topicGroup(topic) === group.id);
+    return { ...group, rows: grouped, selected: grouped.filter((topic) => selected.has(topic.name)).length };
+  }).filter((group) => group.rows.length > 0);
+});
+
+let lastTopicDiscovery = 0;
 async function refreshTopics() {
   if (topicsLoading.value) return;
   topicsLoading.value = true;
   topicsError.value = "";
   try {
-    const listResponse = await fetch("/api/ros/topics");
-    const list = await listResponse.json();
-    if (!list.ok) throw new Error(list.error || "无法获取话题列表");
-    const candidates: { name: string; type: string }[] = (list.topics || []).slice(0, 24);
+    let candidates = topicRows.value.map(({ name, type }) => ({ name, type }));
+    if (!lastTopicDiscovery || Date.now() - lastTopicDiscovery >= 10000) {
+      const listResponse = await fetch("/api/ros/topics");
+      const list = await listResponse.json();
+      if (!listResponse.ok || !list.ok) throw new Error(list.error || "无法获取话题列表");
+      candidates = (list.topics || []).slice(0, 24);
+      lastTopicDiscovery = Date.now();
+    }
     let rates: Record<string, { hz: number }> = {};
     if (candidates.length > 0) {
       const names = candidates.map((topic) => topic.name).join(",");
-      const rateResponse = await fetch(`/api/ros/topic-rates?topics=${encodeURIComponent(names)}&seconds=2`);
+      const rateResponse = await fetch(`/api/ros/topic-rates?topics=${encodeURIComponent(names)}&seconds=1`);
       const rateData = await rateResponse.json();
-      if (rateData.ok) rates = rateData.rates || {};
+      if (!rateResponse.ok || !rateData.ok) throw new Error(rateData.error || "无法更新话题频率");
+      rates = rateData.rates || {};
     }
     const rows = candidates.map((topic) => ({ ...topic, hz: rates[topic.name]?.hz ?? 0 }));
     const known = new Set(rows.map((topic) => topic.name));
@@ -146,11 +208,11 @@ onMounted(() => {
   tickTimer = setInterval(() => { now.value = Date.now(); }, 1000);
   window.addEventListener("keydown", onEpisodeKey);
   void refreshTopics();
-  // 面板空闲时每 6 秒重测一次频率，录制中不打扰。
+  // One poll at a time; the backend samples continuously without restarting ROS.
   rateTimer = setInterval(() => {
     if (props.busy || active.value || topicsLoading.value) return;
     void refreshTopics();
-  }, 6000);
+  }, 1000);
 });
 onBeforeUnmount(() => {
   if (rateTimer) clearInterval(rateTimer);
@@ -202,16 +264,39 @@ button:disabled { cursor: default; opacity: .45; }
 .task, .saved, .error, .workflow-note { overflow-wrap: anywhere; font-size: 10px; line-height: 1.45; }.task { color: #5e6265; }.task b { color: #292b2e; }.saved { color: #258260; }.workflow-note { color: #85898c; }
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }.main-actions { grid-template-columns: .8fr 1.4fr; }
 .discard { color: #55595c; background: #eaebeb; }.retry { color: #6c581e; background: #f7edcf; }.finish { color: #55595c; background: #eaebeb; }.save { color: #fff; background: #f04d52; }.begin { background: #258260; }
-.topic-block { display: grid; gap: 5px; padding: 7px; border: 1px solid #e5e6e6; border-radius: 5px; background: #fbfbfb; }
-.topic-head { display: flex; align-items: center; justify-content: space-between; color: #55595c; font-size: 10px; }
-.topic-head small { color: #85898c; }
-.topic-head .ghost { padding: 3px 7px; border: 1px solid #dcdfe0; border-radius: 4px; color: #55595c; background: #fff; font-size: 9px; }
-.topic-list { display: grid; gap: 3px; max-height: 132px; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
-.topic-list li { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.topic-list label { display: flex; align-items: center; gap: 5px; overflow: hidden; }
-.topic-list code { overflow: hidden; color: #3f4448; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
-.topic-list .hz { flex: none; color: #258260; font: 9px/1 ui-monospace, monospace; }
-.topic-list .hz.silent { color: #b0b4b6; }
-.topic-empty { color: #85898c; font-size: 9px; }
+.topic-block { display: grid; gap: 10px; min-width: 0; padding: 12px; border: 1px solid #e1e7e4; border-radius: 10px; background: #f8faf9; }
+.topic-head, .topic-heading { display: flex; align-items: center; gap: 7px; }
+.topic-head { justify-content: space-between; }
+.topic-heading { color: #343f39; font-size: 12px; font-weight: 650; }
+.topic-count { padding: 3px 7px; border: 1px solid #d4e7dc; border-radius: 5px; background: #edf6f0; color: #2a7854; font-size: 10px; font-weight: 600; white-space: nowrap; }
+.topic-auto { display: inline-flex; align-items: center; gap: 5px; color: #8b988f; font-size: 9px; white-space: nowrap; }
+.topic-auto i { width: 5px; height: 5px; border-radius: 50%; background: #79a58b; }
+.topic-search svg { width: 13px; height: 13px; flex: none; }
+.topic-search { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 7px 9px; border: 1px solid #e0e6e2; border-radius: 6px; background: #fff; color: #8a978f; }
+.topic-search:focus-within { border-color: #7cb49a; box-shadow: 0 0 0 2px #e8f3ec; }
+.topic-search input { flex: 1; min-width: 0; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; font-size: 11px; }
+.topic-search input:focus { box-shadow: none; }
+.topic-search input::placeholder { color: #99a29d; }
+.topic-list { display: grid; gap: 12px; min-width: 0; max-height: min(400px, 48vh); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #cad6ce transparent; padding-right: 4px; }
+.topic-group { min-width: 0; }
+.topic-group-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 1px 2px 7px; }
+.topic-group-heading h3 { color: #728078; font-size: 10px; font-weight: 600; }
+.topic-group-heading > span { color: #98a39c; font-size: 9px; font-variant-numeric: tabular-nums; }
+.topic-options { display: grid; gap: 6px; }
+.topic-option { display: grid; grid-template-columns: 15px minmax(0, 1fr); align-items: start; gap: 9px; min-width: 0; padding: 9px; border: 1px solid #e3e8e5; border-radius: 7px; background: #fff; cursor: pointer; transition: border-color .15s, background .15s; }
+.topic-option:hover { border-color: #b8cdc0; background: #fcfefd; }
+.topic-option.selected { border-color: #c5ddce; background: #f0f7f3; }
+.topic-option:focus-within { outline: 2px solid #75b99f; outline-offset: 1px; }
+.topic-option input { width: 15px; height: 15px; margin: 1px 0 0; padding: 0; accent-color: #2c865f; cursor: pointer; }
+.topic-copy { display: block; min-width: 0; }
+.topic-option-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
+.topic-option-head strong { min-width: 0; color: #46564b; font-size: 11px; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+.topic-rate { display: inline-flex; align-items: center; gap: 4px; flex: none; padding: 3px 5px; border-radius: 4px; background: #e2f0e7; color: #2b7c54; font: 600 9px/1.3 ui-monospace, monospace; white-space: nowrap; }
+.topic-rate i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; }
+.topic-rate.silent { color: #8d9690; background: #eef1ef; font-family: inherit; font-weight: 500; }
+.topic-path { display: block; max-width: 100%; margin-top: 4px; color: #758078; font: 400 10.5px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+.topic-option.selected .topic-path { color: #557160; }
+.topic-empty { padding: 18px 10px; border: 1px dashed #dce5df; border-radius: 6px; background: #fff; color: #8b968f; font-size: 11px; text-align: center; line-height: 1.6; }
+.topic-update-error { color: #a26d28; font-size: 10px; }
 @keyframes pulse { 50% { opacity: .25; } }
 </style>

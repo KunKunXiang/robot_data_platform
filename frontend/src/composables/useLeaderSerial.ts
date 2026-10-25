@@ -3,7 +3,14 @@ import type { JointData } from "./useWebSocket";
 
 type Calibration = Record<string, { id: number; drive_mode: number; homing_offset: number; range_min: number; range_max: number }>;
 type SerialPortLike = { open(options: { baudRate: number; bufferSize?: number }): Promise<void>; close(): Promise<void>; readable: ReadableStream<Uint8Array> | null; writable: WritableStream<Uint8Array> | null };
-type SerialNavigator = Navigator & { serial?: { requestPort(): Promise<SerialPortLike> } };
+type SerialConnectionEventLike = Event & { port?: SerialPortLike };
+type SerialNavigator = Navigator & {
+  serial?: {
+    requestPort(): Promise<SerialPortLike>;
+    addEventListener?(type: "disconnect", listener: (event: SerialConnectionEventLike) => void): void;
+    removeEventListener?(type: "disconnect", listener: (event: SerialConnectionEventLike) => void): void;
+  };
+};
 
 const names = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"] as const;
 type So101JointName = (typeof names)[number];
@@ -54,6 +61,7 @@ export function useLeaderSerial(
   let consecutivePollFailures = 0;
   let lastSentJoints: JointData | null = null;
   let lastSentAt = 0;
+  let detachDisconnectListener: (() => void) | null = null;
 
   const delay = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
 
@@ -204,6 +212,16 @@ export function useLeaderSerial(
       consecutivePollFailures = 0;
       lastSentJoints = null;
       lastSentAt = 0;
+      // 适配器被拔出时 Chrome 会触发 disconnect，但部分 USB 转接板的 readable
+      // 不会立刻报错，读取会一直等到超时。这里直接置位失败标志，让下一轮采样
+      // 立即失败并进入释力流程，而不是继续用最后一帧目标把机械臂顶住。
+      const onDeviceDisconnect = (event: SerialConnectionEventLike) => {
+        if (!active) return;
+        if (event.port && event.port !== port) return;
+        readFailure = new Error("Leader 串口已断开（设备已拔出）");
+      };
+      serial.addEventListener?.("disconnect", onDeviceDisconnect);
+      detachDisconnectListener = () => serial.removeEventListener?.("disconnect", onDeviceDisconnect);
       void readLoop();
       await disableLeaderTorque();
       // 给半双工适配器留出发送 ACK 和切回接收方向的时间。
@@ -277,6 +295,8 @@ export function useLeaderSerial(
   async function disconnect() {
     active = false;
     connected.value = false;
+    detachDisconnectListener?.();
+    detachDisconnectListener = null;
     try { await reader?.cancel(); } catch { /* port may already be gone */ }
     try { reader?.releaseLock(); writer?.releaseLock(); } catch { /* ignore */ }
     reader = null; writer = null; buffer = [];

@@ -50,7 +50,7 @@
         </div>
       </header>
 
-      <main v-if="workspace === 'control'" class="main">
+      <main v-if="workspace === 'control'" class="main" :class="{ 'connection-collapsed': !connectionPanelExpanded, 'recorder-collapsed': !recordingPanelExpanded }">
         <section class="page-title" aria-label="页面标题">
           <p>实时控制中心</p>
           <h1>概览</h1>
@@ -76,9 +76,20 @@
             <div v-else class="joint-empty">正在读取 Leader 串口</div>
           </section>
         </section>
-        <aside class="right-rail" aria-label="采集控制">
-          <section class="panel recorder" aria-label="数据录制"><RecordingPanel :recording="recording" :busy="recordingPending" @start="handleRecordingStart" @next="handleRecordingNext" @begin="handleRecordingBegin" @retry="handleRecordingRetry" @finish="handleRecordingFinish" @cancel="handleRecordingCancel" /></section>
-          <section class="panel ctrl" aria-label="机械臂连接"><ControlPanel :ports="ports" :detected-cameras="detectedCameras" :active-cameras="activeCameras" :camera-switchable="cameraSwitchable" :running="running" :busy="actionPending" :serial-error="serialError" :control-latency="metrics.controlLatency" @refresh="fetchPorts" @start="handleStart" @stop="handleStop" @switch-camera="handleSwitchCamera" @swap-camera-views="handleSwapCameraViews" /></section>
+        <aside class="left-rail side-rail" :class="{ 'is-collapsed': !connectionPanelExpanded }" aria-label="机械臂连接侧栏">
+          <button class="side-rail-toggle" type="button" :aria-expanded="connectionPanelExpanded" aria-controls="connection-panel" :aria-label="connectionPanelExpanded ? '收起机械臂连接' : '展开机械臂连接'" @click="connectionPanelExpanded = !connectionPanelExpanded">
+            <ArrowLeft v-if="connectionPanelExpanded" aria-hidden="true" /><ArrowRight v-else aria-hidden="true" />
+            <span>{{ connectionPanelExpanded ? '收起连接面板' : '机械臂连接' }}</span>
+          </button>
+          <div id="connection-panel" v-show="connectionPanelExpanded" class="side-rail-content"><section class="panel ctrl" aria-label="机械臂连接"><ControlPanel :ports="ports" :detected-cameras="detectedCameras" :active-cameras="activeCameras" :camera-switchable="cameraSwitchable" :running="running" :busy="actionPending" :serial-error="serialError" :control-latency="metrics.controlLatency" @refresh="fetchPorts" @start="handleStart" @stop="handleStop" @switch-camera="handleSwitchCamera" @swap-camera-views="handleSwapCameraViews" /></section></div>
+        </aside>
+        <aside class="right-rail side-rail" :class="{ 'is-collapsed': !recordingPanelExpanded }" aria-label="数据录制侧栏">
+          <button class="side-rail-toggle" type="button" :aria-expanded="recordingPanelExpanded" aria-controls="recording-panel" :aria-label="recordingPanelExpanded ? '收起数据录制' : '展开数据录制'" @click="recordingPanelExpanded = !recordingPanelExpanded">
+            <ArrowRight v-if="recordingPanelExpanded" aria-hidden="true" /><ArrowLeft v-else aria-hidden="true" />
+            <span>{{ recordingPanelExpanded ? '收起录制面板' : '数据录制' }}</span>
+            <i v-if="!recordingPanelExpanded && ['preparing', 'recording', 'saving', 'ready'].includes(recording.state)" class="rail-recording-indicator" aria-label="采集任务进行中"></i>
+          </button>
+          <div id="recording-panel" v-show="recordingPanelExpanded" class="side-rail-content"><section class="panel recorder" aria-label="数据录制"><RecordingPanel :recording="recording" :busy="recordingPending" @start="handleRecordingStart" @next="handleRecordingNext" @begin="handleRecordingBegin" @retry="handleRecordingRetry" @finish="handleRecordingFinish" @cancel="handleRecordingCancel" /></section></div>
         </aside>
       </main>
       <div v-else-if="workspace === 'motors'" class="route-view">
@@ -136,7 +147,19 @@ import MotorControlWorkspace from "./components/MotorControlWorkspace.vue";
 import AuthGate from "./components/AuthGate.vue";
 import UserManagementWorkspace from "./components/UserManagementWorkspace.vue";
 import { useLeaderSerial } from "./composables/useLeaderSerial";
-import { DataLine, Files, Operation, User, WarningFilled } from "@element-plus/icons-vue";
+import { DataLine, Files, Operation, User, WarningFilled, ArrowLeft, ArrowRight } from "@element-plus/icons-vue";
+
+function rememberedPanel(key: string): boolean {
+  try { return localStorage.getItem(key) === "open"; } catch { return false; }
+}
+const connectionPanelExpanded = ref(rememberedPanel("robot-connection-panel"));
+const recordingPanelExpanded = ref(rememberedPanel("robot-recording-panel"));
+watch([connectionPanelExpanded, recordingPanelExpanded], ([connection, recording]) => {
+  try {
+    localStorage.setItem("robot-connection-panel", connection ? "open" : "closed");
+    localStorage.setItem("robot-recording-panel", recording ? "open" : "closed");
+  } catch { /* The panels still work when browser storage is unavailable. */ }
+});
 
 const authReady = ref(false);
 const authenticated = ref(false);
@@ -319,7 +342,21 @@ async function runSelfCheck(config?: { followerId?: string; showModal?: boolean 
 async function stopAfterLeaderFailure() {
   if (serialError.value) frontError.value = `主臂串口断开: ${serialError.value}`;
   if (!running.value) return;
-  log("主臂已断开，正在安全停止后端遥操作...");
+  log("主臂已断开，正在停止遥操作并释放电机扭矩...");
+  // 串口掉线后网页不再发送动作，Follower 会停在最后一帧目标上继续通电。
+  // 这里显式走急停释力，而不是只把后端停掉等驱动超时。
+  try {
+    const res = await fetch("/api/emergency-release", { method: "POST" });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      emergencyReleased.value = true;
+      log("已停止遥操作，Follower 电机扭矩已释放");
+      return;
+    }
+    log(`释力失败，改为普通停止: ${data.error || `状态码 ${res.status}`}`);
+  } catch (cause) {
+    log(`释力请求失败，改为普通停止: ${cause}`);
+  }
   try {
     const res = await fetch("/api/stop", { method: "POST" });
     const data = await res.json();
@@ -630,9 +667,13 @@ body { background: #f7f8f8; color: #242629; }
 @media (max-width: 880px) { .topbar { height: auto; min-height: 60px; flex-wrap: wrap; padding-block: 10px; }.topbar-status { display: none; }.main { grid-template-columns: 1fr; grid-template-areas: "live" "recorder"; }.right-rail { width: min(100%, 600px); } }
 @media (max-width: 580px) { .topbar { gap: 9px; padding-inline: 12px; }.workspace-tabs { order: 3; width: 100%; overflow-x: auto; }.workspace-tabs button { padding: 7px 9px; font-size: 11px; }.main { padding: 12px; gap: 12px; }.camera-grid,.capture-details { grid-template-columns: 1fr; gap: 12px; padding: 12px; }.capture-details { padding:0; }.workspace-heading { padding: 13px; } }
 /* Adaptive camera layout: keep cameras and recording panel visible at any resolution. */
-.camera-view { display: flex; flex-direction: column; min-height: 0; }
-.camera-view-root { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-.camera-view .video-box { width: auto; max-width: 100%; min-height: 0; flex: 1; align-self: center; }
+/* 四路画面统一画框：每格等宽、固定 16:9，高度只由列宽决定。
+   原先 .video-box 用 width:auto + flex:1，离线相机只剩占位文字会缩成小方块，
+   不同分辨率/传输方式（H264 视频 vs JPEG）的格子高度也不一致。 */
+.camera-grid { align-items: start; }
+.camera-view { display: block; min-width: 0; min-height: 0; }
+.camera-view-root { display: block; min-height: 0; }
+.camera-view .video-box { width: 100%; max-width: 100%; min-height: 0; flex: none; align-self: stretch; aspect-ratio: 16 / 9; }
 .camera-grid-four .camera-view { max-height: min(400px, calc((100vh - 330px) / 2)); }
 .capture-details { grid-template-columns: minmax(0, 1fr) minmax(230px, 330px); }
 @container (min-width: 1050px) { .camera-grid-four { grid-template-columns: repeat(4, minmax(0, 1fr)); } .camera-grid-four .camera-view { max-height: min(460px, calc(100vh - 380px)); } }
@@ -757,4 +798,56 @@ body { background: #f7f8f8; color: #242629; }
 }
 @media (max-width: 960px) { .main { grid-template-columns: 1fr; grid-template-areas: "title" "live" "recorder"; } }
 @media (max-width: 680px) { .main { padding: 24px 14px 30px; gap: 16px; } .page-title h1 { font-size: 26px; } .topbar { padding-inline: 14px; } .joint-bars { grid-template-columns:1fr; } }
+
+/* Two slim gutters hold the side-panel handles; the camera wall always keeps the
+   full centre width, and an opened panel floats above the video instead of
+   reflowing the layout. */
+.main { --rail-gutter: 46px; position: relative; display: grid; width: 100%; max-width: none; margin-inline: auto; padding: 12px clamp(10px, 1.4vw, 24px) 14px; grid-template-columns: var(--rail-gutter) minmax(0, 1fr) var(--rail-gutter); grid-template-areas: "title title title" "connection live recorder"; align-items: start; gap: 8px 12px; }
+.left-rail { grid-area: connection; }
+.right-rail { grid-area: recorder; }
+.side-rail { position: sticky; top: 62px; display: block; width: 100%; min-width: 0; }
+.side-rail-toggle { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; width: 100%; min-height: 148px; padding: 12px 8px; border: 1px solid #e0e6e2; border-radius: 9px; color: #728078; background: #fff; font-family: inherit; font-size: 11px; font-weight: 500; line-height: 1.5; cursor: pointer; transition: color .15s, background .15s, border-color .15s; }
+.side-rail-toggle:hover { color: #2e7654; border-color: #b8cfc0; background: #f3f8f5; }
+.side-rail-toggle:focus-visible { outline: 2px solid #75b99f; outline-offset: 2px; }
+.side-rail-toggle[aria-expanded="true"] { color: #fff; border-color: #2e7654; background: #2e7654; }
+.side-rail-toggle svg { width: 13px; height: 13px; flex: none; }
+.side-rail-toggle span { writing-mode: vertical-rl; letter-spacing: 3px; }
+.rail-recording-indicator { width: 7px; height: 7px; border-radius: 50%; background: #ed5157; box-shadow: 0 0 0 3px #fff0f0; }
+.side-rail-content { position: fixed; top: 58px; bottom: 14px; z-index: 70; width: min(372px, calc(100vw - 96px)); padding: 6px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #cfd9d2 transparent; border-radius: 14px; background: #eef1ef; }
+.side-rail-content > .panel { box-shadow: 0 20px 46px rgba(16, 24, 20, .18); }
+.left-rail .side-rail-content { left: calc(var(--rail-gutter) + 12px); }
+.right-rail .side-rail-content { right: calc(var(--rail-gutter) + 12px); }
+
+/* One-screen workspace: camera height follows the viewport, all four frames stay
+   equally sized and keep 16:9. Joint state cards sit side by side. */
+.live-workspace { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.live-workspace > .live-panel { grid-column: 1 / -1; }
+.live-workspace > .joint-state-card:last-child:nth-child(2) { grid-column: 1 / -1; }
+.page-title h1 { font-size: 24px; }
+.workspace-heading { min-height: 46px; padding: 8px 14px; }
+/* 画面墙：宽屏一行四路，窄屏 2×2；四格等大且彼此紧贴，不再各自居中留下大片空隙。 */
+.camera-grid { --frame-w: max(160px, calc((100dvh - 552px) / 2 * 16 / 9)); grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px; max-width: calc(var(--frame-w) * 2 + 28px); margin-inline: auto; }
+.camera-grid > .camera-view { min-width: 0; max-height: none; }
+.camera-view .view-heading { margin-bottom: 6px; }
+@container (min-width: 1120px) {
+  .camera-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); max-width: none; }
+}
+.joint-state-card { padding: 14px; }
+.joint-card-heading { margin-bottom: 12px; }
+.joint-card-heading h2 { font-size: 14px; }
+.joint-bars { gap: 10px 18px; }
+.joint-empty { min-height: 92px; }
+
+@media (max-width: 1000px) {
+  .main { --rail-gutter: 40px; padding: 10px 10px 14px; gap: 8px 10px; }
+  .side-rail { position: static; }
+  .side-rail-toggle { min-height: 120px; }
+  .side-rail-content { top: 54px; bottom: 10px; width: min(340px, calc(100vw - 76px)); }
+}
+@media (max-width: 620px) {
+  .main { --rail-gutter: 34px; padding: 8px 8px 12px; }
+  .live-workspace { grid-template-columns: 1fr; }
+  .camera-grid { grid-template-columns: 1fr; }
+  .left-rail .side-rail-content, .right-rail .side-rail-content { left: 8px; right: 8px; width: auto; }
+}
 </style>

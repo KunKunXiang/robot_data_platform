@@ -134,6 +134,7 @@ curl -k -sS https://ROBOT_HOST:5173/api/status
 
 - 当前部署已关闭 Better Auth 的 `disableOriginCheck` 和 `disableCSRFCheck`，因此通过变化的局域网 IP、FRP 或代理来源访问时不会出现 `Invalid origin`。这会降低 CSRF 防护；API 仍然要求有效登录会话，并继续执行 viewer/operator/admin 权限检查。
 - Web Serial 只关闭 Leader 扭矩，不向 Follower 写寄存器。
+- Leader 串口掉线（适配器拔出、读取连续失败）时，前端会主动停止遥操作并释放 Follower 扭矩；即使网页已经失联，ROS2 bridge 的指令超时和驱动侧超时仍会在 0.3 s 内断开扭矩。
 - 服务端只在网页控制模式和 ROS2 bridge 正常运行时接受 `action`。
 - WebRTC 控制丢失但 WebSocket 仍在线时自动回退；两个通道都失效时停止遥操作。
 - 首次实机测试应保持低速、小幅动作，并保证 Follower 周围无障碍物。

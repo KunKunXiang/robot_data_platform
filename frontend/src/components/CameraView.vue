@@ -13,8 +13,9 @@
       <!-- Keep the WebRTC element mounted so it can start in the background.  Until
            it has actually produced a frame, retain the JPEG stream as the display. -->
       <video ref="videoElement" :class="{ hidden: !showVideo }" autoplay muted playsinline @playing="videoPlaying = true" @waiting="videoPlaying = false" @emptied="videoPlaying = false"></video>
-      <img v-if="frame || fallbackSrc" :class="{ hidden: showVideo }" :src="frame || fallbackSrc" :alt="title" @load="fallbackLoaded = true" @error="fallbackLoaded = false" />
-      <span v-else-if="!showVideo" class="placeholder">{{ placeholder }}<small>{{ hint }}</small></span>
+      <!-- alt 留空：标题已经写明了视角，图片加载失败时不应该再显示一遍文字。 -->
+      <img v-if="frame || fallbackSrc" :class="{ hidden: showVideo || imageFailed }" :src="frame || fallbackSrc" alt="" @load="onImageLoad" @error="onImageError" />
+      <span v-if="showPlaceholder" class="placeholder">{{ placeholder }}<small>{{ hint }}</small></span>
     </div>
   </div>
 </template>
@@ -44,10 +45,22 @@ const props = withDefaults(defineProps<{
 });
 
 const fallbackLoaded = ref(false);
+const imageFailed = ref(false);
 const videoElement = ref<HTMLVideoElement | null>(null);
 const videoPlaying = ref(false);
 const hasImage = computed(() => videoPlaying.value || Boolean(props.frame) || fallbackLoaded.value);
 const showVideo = computed(() => videoPlaying.value && props.stream?.getVideoTracks().some((track) => track.readyState === "live") === true);
+const showPlaceholder = computed(() => !showVideo.value && ((!props.frame && !props.fallbackSrc) || imageFailed.value));
+
+function onImageLoad() {
+  imageFailed.value = false;
+  fallbackLoaded.value = true;
+}
+
+function onImageError() {
+  imageFailed.value = true;
+  fallbackLoaded.value = false;
+}
 
 function formatLatency(value: number | null): string {
   return value === null ? "--" : `${value} 毫秒`;
@@ -106,13 +119,17 @@ h2 { margin-top: 2px; color: #292b2e; font-size: 14px; letter-spacing: 0; }
 
 @container (max-width: 300px) {
   .view-heading { align-items: flex-end; margin-bottom: 7px; }
-  .kicker { display: none; }
   h2 { margin-top: 0; font-size: 12px; }
   .view-status { gap: 3px; }
   .latency, .live { font-size: 8px; }
   .video-box { border-radius: 6px; }
   .placeholder { padding: 6px; font-size: 9px; }
   .placeholder small { display: none; }
+}
+
+/* 四路并排时每格约 280–300px，仍然保留“RGB CAM n / USB CAM n”标签以便区分。 */
+@container (max-width: 230px) {
+  .kicker { display: none; }
 }
 
 @container (max-width: 190px) {

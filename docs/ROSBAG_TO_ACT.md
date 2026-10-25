@@ -11,7 +11,7 @@
 
 `action` 不可从 `/joint_states` 导出：它是机械臂滞后后的实际状态，不是示教者给出的目标动作。
 
-在装有 ROS2、LeRobot 的训练环境中运行转换工具，并先做只读检查。当前相机源约 9 Hz，默认的 8 Hz 可避免重复/插值图像：
+在装有 ROS2、LeRobot 的训练环境中运行转换工具，并先做只读检查。相机源是 30 FPS，默认采样率与之一致；需要更小的数据集时用 `--fps 15`：
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -19,7 +19,7 @@ source /opt/ros/humble/setup.bash
   robot_data_platform/tools/rosbag_to_act/rosbag_to_lerobot.py /home/nvidia/lerobot_datasets/so101_dataset --dry-run
 ```
 
-输出中每段的 `frames` 应接近 `duration_s * 8`。`skipped` 表示某时刻没有足够近的图像、状态或历史命令；先检查并剔除异常段，不能用缺失数据填零。
+输出中每段的 `frames` 应接近 `duration_s * --fps`。转换前建议先用 `tools/sync_check.py` 确认时间戳对齐。`skipped` 表示某时刻没有足够近的图像、状态或历史命令；先检查并剔除异常段，不能用缺失数据填零。
 
 确认后，生成一个新的 LeRobot v3 数据集目录：
 

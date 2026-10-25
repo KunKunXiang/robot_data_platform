@@ -180,7 +180,7 @@ Follower 串口由机器人主机上的 ROS2 hardware plugin 打开。控制来�
 
 `action` 必须来自控制器命令，不能以 `/joint_states` 代替；后者是存在滞后的实际反馈。
 
-先做只读预检。默认 8 FPS 与约 9 Hz 的相机源匹配，可减少重复或插值帧：
+先做只读预检。相机源是 30 FPS，默认采样率与之对齐；数据量需要压缩时再降到 15 FPS：
 
 ```bash
 cd ~/so101_hardware_cpp
@@ -216,8 +216,17 @@ source /opt/ros/humble/setup.bash
   --episodes 0 1 3 4
 ```
 
-可用参数包括 `--fps`（1 到 30，默认 8）、`--task`（缺少 episode 任务时的备用任务名）和
-`--max-image-skew-ms`、`--max-state-skew-ms`、`--max-command-age-ms`（时间对齐容差）。
+可用参数包括 `--fps`（1 到 30，默认 30）、`--task`（缺少 episode 任务时的备用任务名）和
+`--max-image-skew-ms`（默认 20）、`--max-state-skew-ms`（默认 20）、`--max-command-age-ms`、
+`--max-stereo-skew-ms`（左右目配对允许的最大时间差，默认 20）。
+
+录制后可用 `tools/sync_check.py` 检查时间戳质量：
+
+```bash
+python3 robot_data_platform/tools/sync_check.py <bag 目录>
+```
+
+它会给出图像到最近 `/joint_states` 的偏移分布、左右目配对 skew 和按帧序号对齐的常值偏移。
 
 LeRobot v3 将数据按分块保存，而不是每个 episode 一个目录。一个较小的数据集通常只会有
 一个 Parquet 文件和每路相机一个 MP4；`meta/episodes/` 中的索引会将它们切分为各个 episode：

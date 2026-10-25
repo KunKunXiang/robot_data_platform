@@ -604,6 +604,9 @@ let cameraError: string | null = null;
 let cameraMetrics: Record<string, unknown> = {};
 let latestCameraFrame: Buffer | null = null;
 let cameraLocalFrameAt = 0;
+// 相机采集时刻（来自 image header.stamp，毫秒），与到达时刻分开记录：
+// 到达时间用于判断数据是否新鲜，采集时间才用于判断左右目是否真的同步。
+let cameraCaptureAt = 0;
 function startCamera(index: number): void {
   if (!ENABLE_CAMERA || index < 0) return;
   if (cameraBridge) cameraBridge.stop();
@@ -647,6 +650,7 @@ function startCamera(index: number): void {
 let cameraBridge2: GStreamerCameraBridge | null = null;
 let activeCameraIndex2 = -1;
 let camera2LastFrameAt = 0;
+let camera2CaptureAt = 0;
 let camera2Error: string | null = null;
 let camera2Metrics: Record<string, unknown> = {};
 let latestCamera2Frame: Buffer | null = null;
@@ -665,11 +669,14 @@ function handleRosCameraFrame(msg: BridgeMessage): boolean {
   if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return false;
   const now = Date.now();
   const ts = typeof msg.ts === "number" && Number.isFinite(msg.ts) ? msg.ts : now / 1000;
+  const captureMs = Math.round(ts * 1000);
   if (camera === 1) {
-    cameraLastFrameAt = now; cameraError = null; latestCameraFrame = jpeg; cameraLocalFrameAt = now;
+    cameraLastFrameAt = now; cameraCaptureAt = captureMs;
+    cameraError = null; latestCameraFrame = jpeg; cameraLocalFrameAt = now;
     cameraMetrics = { ...cameraMetrics, source: "ros", topic: "/camera1/image_raw/compressed" };
   } else if (camera === 2) {
-    camera2LastFrameAt = now; camera2Error = null; latestCamera2Frame = jpeg; camera2LocalFrameAt = now;
+    camera2LastFrameAt = now; camera2CaptureAt = captureMs;
+    camera2Error = null; latestCamera2Frame = jpeg; camera2LocalFrameAt = now;
     camera2Metrics = { ...camera2Metrics, source: "ros", topic: "/camera2/image_raw/compressed" };
   }
   streamManager.updateFrame(camera === 1 ? "camera" : `camera${camera}`, jpeg);
@@ -682,6 +689,7 @@ function startCamera2(index: number): void {
   if (cameraBridge2) cameraBridge2.stop();
   activeCameraIndex2 = index;
   camera2LastFrameAt = 0;
+  camera2CaptureAt = 0;
   camera2Error = null;
   camera2Metrics = {};
   if (USE_ROS_CAMERA) {
@@ -806,6 +814,12 @@ function finalizeRecordingSidecar(endedAt: number): void {
   }
 }
 
+// 左右目同步性用采集时间戳判断；任一路缺失时返回 0，退回到只看新鲜度。
+function stereoCaptureSkewMs(): number {
+  if (cameraCaptureAt <= 0 || camera2CaptureAt <= 0) return 0;
+  return Math.abs(cameraCaptureAt - camera2CaptureAt);
+}
+
 function captureReady(): boolean {
   const now = Date.now();
   return Boolean(
@@ -816,7 +830,7 @@ function captureReady(): boolean {
     && latestCamera2Frame
     && now - cameraLastFrameAt <= RECORDING_MAX_SENSOR_AGE_MS
     && now - camera2LastFrameAt <= RECORDING_MAX_SENSOR_AGE_MS
-    && Math.abs(cameraLastFrameAt - camera2LastFrameAt) <= RECORDING_MAX_CAMERA_SKEW_MS,
+    && stereoCaptureSkewMs() <= RECORDING_MAX_CAMERA_SKEW_MS,
   );
 }
 
@@ -3566,7 +3580,7 @@ app.post("/api/recording/start", (req, res) => {
     || !latestCamera2Frame
     || now - cameraLastFrameAt > RECORDING_MAX_SENSOR_AGE_MS
     || now - camera2LastFrameAt > RECORDING_MAX_SENSOR_AGE_MS
-    || Math.abs(cameraLastFrameAt - camera2LastFrameAt) > RECORDING_MAX_CAMERA_SKEW_MS
+    || stereoCaptureSkewMs() > RECORDING_MAX_CAMERA_SKEW_MS
   ) {
     res.status(409).json({ ok: false, error: "录制需要两路实时摄像头画面" });
     return;

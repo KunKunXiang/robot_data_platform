@@ -149,11 +149,17 @@ def main() -> None:
     parser.add_argument("input", type=Path, help="dataset directory containing episode_0000/ directories")
     parser.add_argument("--output", type=Path, help="new LeRobot dataset directory; required unless --dry-run")
     parser.add_argument("--repo-id", default="local/so101_act")
-    parser.add_argument("--fps", type=int, default=8, help="fixed training sample rate; source cameras are about 9 Hz")
+    parser.add_argument("--fps", type=int, default=30,
+                        help="fixed training sample rate; default matches the 30 Hz camera, "
+                             "drop to 15 to halve dataset size")
     parser.add_argument("--task", default="", help="fallback task when episode sidecar has none")
     parser.add_argument("--episodes", nargs="*", type=int, help="episode indexes to convert")
-    parser.add_argument("--max-image-skew-ms", type=float, default=90.0)
-    parser.add_argument("--max-state-skew-ms", type=float, default=40.0)
+    parser.add_argument("--max-image-skew-ms", type=float, default=20.0,
+                        help="max distance between a sample and its nearest image (30 Hz -> 33 ms period)")
+    parser.add_argument("--max-state-skew-ms", type=float, default=20.0,
+                        help="max distance between a sample and its nearest joint_states (100 Hz)")
+    parser.add_argument("--max-stereo-skew-ms", type=float, default=20.0,
+                        help="max timestamp difference between the paired left/right frames")
     parser.add_argument("--max-command-age-ms", type=float, default=40.0)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -173,6 +179,7 @@ def main() -> None:
     image_limit = int(args.max_image_skew_ms * 1_000_000)
     state_limit = int(args.max_state_skew_ms * 1_000_000)
     command_limit = int(args.max_command_age_ms * 1_000_000)
+    stereo_limit = int(args.max_stereo_skew_ms * 1_000_000)
     period = round(1_000_000_000 / args.fps)
     dataset = None
     reports = []
@@ -183,7 +190,7 @@ def main() -> None:
             end = min(items[-1].timestamp for items in streams.values() if items)
             if end <= start:
                 raise ValueError(f"{episode_path.name}: streams have no overlapping interval")
-            skipped = {"camera1": 0, "camera2": 0, "state": 0, "arm_command": 0, "gripper_command": 0}
+            skipped = {"camera1": 0, "camera2": 0, "state": 0, "arm_command": 0, "gripper_command": 0, "stereo_pair": 0}
             frames = []
             for timestamp in range(start, end + 1, period):
                 camera1 = nearest(streams[CAMERA1_TOPIC], timestamp, image_limit)
@@ -191,6 +198,12 @@ def main() -> None:
                 state = nearest(streams[STATE_TOPIC], timestamp, state_limit)
                 arm = previous(streams[ARM_COMMAND_TOPIC], timestamp, command_limit)
                 gripper = previous(streams[GRIPPER_COMMAND_TOPIC], timestamp, command_limit)
+                # 左右目是两条独立 pipeline，没有硬件同步：各自 nearest 到的帧
+                # 可能差半帧以上，训练时会把不同时刻的画面当成一对。这里直接丢弃。
+                if (camera1 is not None and camera2 is not None
+                        and abs(camera1.timestamp - camera2.timestamp) > stereo_limit):
+                    skipped["stereo_pair"] += 1
+                    continue
                 values = {"camera1": camera1, "camera2": camera2, "state": state, "arm_command": arm, "gripper_command": gripper}
                 missing = [name for name, value in values.items() if value is None]
                 if missing:

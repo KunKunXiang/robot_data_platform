@@ -6,3 +6,7 @@ robot-server/node_modules/better-sqlite3/build/
 
 # 本机生成的 HTTPS 证书（含私钥），start_robot.sh 首次启动时自动生成
 .certs/
+
+# Python 缓存
+__pycache__/
+*.py[cod]

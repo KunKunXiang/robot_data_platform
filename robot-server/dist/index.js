@@ -605,6 +605,9 @@ let cameraError = null;
 let cameraMetrics = {};
 let latestCameraFrame = null;
 let cameraLocalFrameAt = 0;
+// 相机采集时刻（来自 image header.stamp，毫秒），与到达时刻分开记录：
+// 到达时间用于判断数据是否新鲜，采集时间才用于判断左右目是否真的同步。
+let cameraCaptureAt = 0;
 function startCamera(index) {
     if (!ENABLE_CAMERA || index < 0)
         return;
@@ -651,6 +654,7 @@ function startCamera(index) {
 let cameraBridge2 = null;
 let activeCameraIndex2 = -1;
 let camera2LastFrameAt = 0;
+let camera2CaptureAt = 0;
 let camera2Error = null;
 let camera2Metrics = {};
 let latestCamera2Frame = null;
@@ -672,8 +676,10 @@ function handleRosCameraFrame(msg) {
         return false;
     const now = Date.now();
     const ts = typeof msg.ts === "number" && Number.isFinite(msg.ts) ? msg.ts : now / 1000;
+    const captureMs = Math.round(ts * 1000);
     if (camera === 1) {
         cameraLastFrameAt = now;
+        cameraCaptureAt = captureMs;
         cameraError = null;
         latestCameraFrame = jpeg;
         cameraLocalFrameAt = now;
@@ -681,6 +687,7 @@ function handleRosCameraFrame(msg) {
     }
     else if (camera === 2) {
         camera2LastFrameAt = now;
+        camera2CaptureAt = captureMs;
         camera2Error = null;
         latestCamera2Frame = jpeg;
         camera2LocalFrameAt = now;
@@ -697,6 +704,7 @@ function startCamera2(index) {
         cameraBridge2.stop();
     activeCameraIndex2 = index;
     camera2LastFrameAt = 0;
+    camera2CaptureAt = 0;
     camera2Error = null;
     camera2Metrics = {};
     if (USE_ROS_CAMERA) {
@@ -795,6 +803,12 @@ function finalizeRecordingSidecar(endedAt) {
         console.error("[Server] 写入录制元数据失败:", error);
     }
 }
+// 左右目同步性用采集时间戳判断；任一路缺失时返回 0，退回到只看新鲜度。
+function stereoCaptureSkewMs() {
+    if (cameraCaptureAt <= 0 || camera2CaptureAt <= 0)
+        return 0;
+    return Math.abs(cameraCaptureAt - camera2CaptureAt);
+}
 function captureReady() {
     const now = Date.now();
     return Boolean(latestObservation
@@ -804,7 +818,7 @@ function captureReady() {
         && latestCamera2Frame
         && now - cameraLastFrameAt <= RECORDING_MAX_SENSOR_AGE_MS
         && now - camera2LastFrameAt <= RECORDING_MAX_SENSOR_AGE_MS
-        && Math.abs(cameraLastFrameAt - camera2LastFrameAt) <= RECORDING_MAX_CAMERA_SKEW_MS);
+        && stereoCaptureSkewMs() <= RECORDING_MAX_CAMERA_SKEW_MS);
 }
 function startRecordingEpisode(session) {
     if (!session.active || !bridge?.isRunning() || stopping)
@@ -3798,7 +3812,7 @@ app.post("/api/recording/start", (req, res) => {
         || !latestCamera2Frame
         || now - cameraLastFrameAt > RECORDING_MAX_SENSOR_AGE_MS
         || now - camera2LastFrameAt > RECORDING_MAX_SENSOR_AGE_MS
-        || Math.abs(cameraLastFrameAt - camera2LastFrameAt) > RECORDING_MAX_CAMERA_SKEW_MS) {
+        || stereoCaptureSkewMs() > RECORDING_MAX_CAMERA_SKEW_MS) {
         res.status(409).json({ ok: false, error: "录制需要两路实时摄像头画面" });
         return;
     }

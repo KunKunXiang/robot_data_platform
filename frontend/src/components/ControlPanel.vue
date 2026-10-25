@@ -16,21 +16,6 @@
     </div>
 
     <div class="form-group">
-      <label>从臂编号</label>
-      <input v-model="local.followerId" placeholder="如 R12253102" />
-    </div>
-
-    <div class="form-group leader-mode">
-      <label>控制来源</label>
-      <small class="field-note">使用浏览器连接主臂串口，控制优先走 WebRTC。</small>
-      <button class="btn btn-connect" :disabled="serialConnected" @click="$emit('connectLeader', { leaderId: local.leaderId, fps: local.fps })">
-        {{ serialConnected ? "主臂串口已连接" : "连接主臂串口" }}
-      </button>
-      <button class="btn btn-disconnect" :disabled="!serialConnected" @click="$emit('disconnectLeader')">断开主臂串口</button>
-      <p v-if="serialError" class="serial-error">{{ serialError }}</p>
-    </div>
-
-    <div class="form-group">
       <label>主臂编号</label>
       <input v-model="local.leaderId" placeholder="如 R07253102" />
     </div>
@@ -50,13 +35,14 @@
       </div>
     </div>
 
-    <button class="btn btn-start" :disabled="running || busy || !serialConnected" @click="$emit('start', { ...local, remoteLeader: true, commandSource: 'web' })">
+    <button class="btn btn-start" :disabled="running || busy" @click="$emit('start', { ...local, remoteLeader: true, commandSource: 'web' })">
       {{ busy && !running ? "正在启动…" : running ? "遥操作运行中" : "启动遥操作" }}
     </button>
     <button class="btn btn-stop" :disabled="!running || busy" @click="$emit('stop')">
       {{ busy && running ? "正在停止…" : "停止遥操作" }}
     </button>
 
+    <p v-if="serialError" class="serial-error">{{ serialError }}</p>
     <p class="hint">启动前请确认机械臂周围无障碍物。</p>
   </div>
 </template>
@@ -71,7 +57,6 @@ const props = defineProps<{
   cameraSwitchable: boolean;
   running: boolean;
   busy: boolean;
-  serialConnected: boolean;
   serialError: string | null;
   controlLatency: number | null;
 }>();
@@ -82,8 +67,6 @@ const emit = defineEmits<{
   refresh: [];
   switchCamera: [config: { view: string; index: number }];
   swapCameraViews: [];
-  connectLeader: [config: { leaderId: string; fps: number }];
-  disconnectLeader: [];
 }>();
 
 const local = reactive({

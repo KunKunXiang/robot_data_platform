@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Build a disposable Studio preview of ROS 2 bags; never alter source recordings.
+
+Numeric parquet and bounded H264 videos are a viewing cache, not training data.
+All timing uses rosbag receive timestamps on one episode clock. Depth is rendered
+in metres (0..5 m); the original 16/32-bit values remain exclusively in the bag.
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+from collections import deque
+from fractions import Fraction
+import json
+import math
+from pathlib import Path
+import re
+import sys
+
+import av
+import cv2
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import rosbag2_py
+from rclpy.serialization import deserialize_message
+from sensor_msgs.msg import CompressedImage, Image, JointState
+from std_msgs.msg import Float64MultiArray
+
+PREVIEW_VERSION = 1
+STATE = '/joint_states'
+ARM = '/arm_position_controller/commands'
+GRIPPER = '/gripper_position_controller/commands'
+JOINT_NAMES = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper']
+
+
+def emit(message, **kwargs):
+    print(json.dumps({'message': message, **kwargs}, ensure_ascii=False), flush=True)
+
+
+def bag_files(directory):
+    return sorted(p for p in directory.iterdir() if p.is_file() and not p.is_symlink()
+                  and p.suffix in ('.mcap', '.db3'))
+
+
+def episodes(root):
+    if bag_files(root):
+        return [root]
+    result = sorted((p for p in root.iterdir() if p.is_dir() and not p.is_symlink()
+                     and re.fullmatch(r'episode_\d+', p.name) and bag_files(p)),
+                    key=lambda p: int(p.name.split('_')[-1]))
+    if not result:
+        raise ValueError('没有找到 ROS 2 bag（episode_*/ 中或数据集根目录的 .mcap / .db3）')
+    return result
+
+
+def reader_for(directory, topics=None):
+    files = bag_files(directory)
+    if not files:
+        raise ValueError(f'{directory.name}: 找不到 bag 文件')
+    storage = 'mcap' if files[0].suffix == '.mcap' else 'sqlite3'
+    # A raw single-file bag also works without metadata.yaml.
+    uri = directory if (directory / 'metadata.yaml').is_file() else files[0]
+    if len(files) > 1 and not (directory / 'metadata.yaml').is_file():
+        raise ValueError(f'{directory.name}: 分片 bag 缺少 metadata.yaml')
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(uri), storage_id=storage),
+                rosbag2_py.ConverterOptions('cdr', 'cdr'))
+    if topics is not None:
+        reader.set_filter(rosbag2_py.StorageFilter(topics=list(topics)))
+    return reader
+
+
+def image_topics(topic_types):
+    """Prefer recorded H264/raw over duplicate preview streams, retain depth."""
+    groups = {}
+    for topic, kind in sorted(topic_types.items()):
+        if kind not in ('sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage'):
+            continue
+        parts = topic.strip('/').split('/')
+        is_depth = 'depth' in topic.lower()
+        camera = next((p for p in parts if re.fullmatch(r'camera\d+', p)), None)
+        key = (camera + ('_depth' if is_depth else '')) if camera else re.sub(r'[^a-zA-Z0-9_]', '_', topic.strip('/'))
+        rank = 0 if topic.endswith('/image_h264') else 1 if kind.endswith('/Image') else 3 if '/preview/' in topic else 2
+        if key not in groups or rank < groups[key][0]:
+            groups[key] = (rank, topic, kind)
+    return {key: (value[1], value[2]) for key, value in groups.items()}
+
+
+def raw_image(message):
+    enc = message.encoding.lower()
+    specs = {'mono8': ('u1', 1), '8uc1': ('u1', 1), 'bgr8': ('u1', 3), 'rgb8': ('u1', 3),
+             'bgra8': ('u1', 4), 'rgba8': ('u1', 4), '16uc1': ('u2', 1), 'mono16': ('u2', 1), '32fc1': ('f4', 1)}
+    if enc not in specs:
+        raise ValueError(f'暂不支持图像编码 {message.encoding}')
+    dtype, channels = specs[enc]
+    dtype = np.dtype(('>' if message.is_bigendian else '<') + dtype)
+    width, height = int(message.width), int(message.height)
+    stride = int(message.step) or width * channels * dtype.itemsize
+    if width < 1 or height < 1 or stride < width * channels * dtype.itemsize or len(message.data) < height * stride:
+        raise ValueError('图像尺寸、步长或数据长度无效')
+    image = np.ndarray((height, width, channels), dtype=dtype, buffer=bytes(message.data),
+                       strides=(stride, channels * dtype.itemsize, dtype.itemsize)).astype(dtype.newbyteorder('='))
+    if enc in ('16uc1', 'mono16', '32fc1'):
+        depth = image[:, :, 0].astype(np.float32)
+        if enc != '32fc1':
+            depth /= 1000.0
+        return colorize_depth(depth)
+    if enc in ('mono8', '8uc1'):
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    conversions = {'rgb8': cv2.COLOR_RGB2BGR, 'bgra8': cv2.COLOR_BGRA2BGR, 'rgba8': cv2.COLOR_RGBA2BGR}
+    return cv2.cvtColor(image, conversions[enc]) if enc in conversions else image
+
+
+def colorize_depth(metres):
+    valid = np.isfinite(metres) & (metres > 0)
+    scaled = (np.clip(np.nan_to_num(metres, nan=0, posinf=5, neginf=0), 0, 5) * 51).astype(np.uint8)
+    image = cv2.applyColorMap(scaled, cv2.COLORMAP_TURBO)
+    image[~valid] = 0
+    return image
+
+
+def frames(directory, topic, kind):
+    reader = reader_for(directory, [topic])
+    codec = None
+    pending = deque()
+    while reader.has_next():
+        _, raw, stamp = reader.read_next()
+        if kind == 'sensor_msgs/msg/Image':
+            yield int(stamp), raw_image(deserialize_message(raw, Image))
+            continue
+        msg = deserialize_message(raw, CompressedImage)
+        if topic.endswith('/image_h264') or 'h264' in msg.format.lower():
+            if codec is None:
+                # A recording can begin between keyframes. Ignore undecodable P
+                # frames until the first SPS-bearing access unit (repeat headers).
+                payload = bytes(msg.data)
+                nals = re.split(b'\x00\x00\x00?\x01', payload)
+                if not any(nal and nal[0] & 31 == 7 for nal in nals):
+                    continue
+                codec = av.CodecContext.create('h264', 'r')
+            # The platform writes one access unit per message, with B frames disabled.
+            packet = av.Packet(bytes(msg.data))
+            packet.pts = packet.dts = int(stamp)
+            packet.time_base = Fraction(1, 1_000_000_000)
+            pending.append(int(stamp))
+            for frame in codec.decode(packet):
+                fallback = pending.popleft() if pending else int(stamp)
+                yield int(frame.pts) if frame.pts is not None else fallback, frame.to_ndarray(format='bgr24')
+        else:
+            if 'compresseddepth' in msg.format.lower():
+                raise ValueError(f'{topic}: compressedDepth 暂不支持，请使用原始 16UC1 / 32FC1 深度话题')
+            image = cv2.imdecode(np.frombuffer(msg.data, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if image is None:
+                raise ValueError(f'{topic}: 无法解码压缩图像')
+            yield int(stamp), image
+    if codec:
+        for frame in codec.decode(None):
+            fallback = pending.popleft() if pending else int(stamp)
+            yield int(frame.pts) if frame.pts is not None else fallback, frame.to_ndarray(format='bgr24')
+
+
+def numeric_streams(directory, topic_types):
+    result = {}
+    selected = [t for t in (STATE, ARM, GRIPPER) if t in topic_types]
+    reader = reader_for(directory, selected)
+    names = None
+    while reader.has_next():
+        topic, raw, stamp = reader.read_next()
+        if topic == STATE and topic_types[topic] == 'sensor_msgs/msg/JointState':
+            msg = deserialize_message(raw, JointState)
+            if not msg.position or len(msg.name) != len(msg.position):
+                continue
+            values = dict(zip(msg.name, msg.position))
+            if names is None:
+                names = [str(i) for i in range(1, 7)] if all(str(i) in values for i in range(1, 7)) else list(msg.name)
+            if any(name not in values for name in names):
+                raise ValueError('同一 Episode 中关节名称发生变化')
+            value = [float(values[name]) for name in names]
+        elif topic in (ARM, GRIPPER) and topic_types[topic] == 'std_msgs/msg/Float64MultiArray':
+            value = list(deserialize_message(raw, Float64MultiArray).data)
+            if len(value) != (5 if topic == ARM else 1):
+                continue
+        else:
+            continue
+        if all(math.isfinite(v) for v in value):
+            result.setdefault(topic, []).append((int(stamp), value))
+    return result, JOINT_NAMES if names == [str(i) for i in range(1, 7)] else names
+
+
+def sample(stream, grid, previous=False):
+    times = [row[0] for row in stream]
+    output = []
+    for stamp in grid:
+        index = bisect.bisect_right(times, stamp) - 1
+        if previous:
+            output.append(stream[index][1] if index >= 0 else [float('nan')] * len(stream[0][1]))
+        else:
+            candidates = [i for i in (index, index + 1) if 0 <= i < len(stream)]
+            output.append(stream[min(candidates, key=lambda i: abs(times[i] - stamp))][1])
+    return output
+
+
+def encode_preview(directory, topic, kind, output, grid, fps, target_shape=None):
+    source = iter(frames(directory, topic, kind))
+    current = next(source, None)
+    if current is None:
+        raise ValueError(f'{topic}: 没有可解码图像')
+    height, width = current[1].shape[:2]
+    if target_shape:
+        height, width = target_shape[:2]
+    else:
+        scale = min(1, 960 / width, 540 / height)
+        width, height = max(2, int(width * scale) // 2 * 2), max(2, int(height * scale) // 2 * 2)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    container = av.open(str(output), 'w')
+    try:
+        stream = container.add_stream('libx264', rate=fps)
+        stream.width, stream.height, stream.pix_fmt = width, height, 'yuv420p'
+        stream.options = {'preset': 'ultrafast', 'crf': '26', 'tune': 'zerolatency'}
+        following = next(source, None)
+        for i, stamp in enumerate(grid):
+            while following is not None and following[0] <= stamp:
+                current, following = following, next(source, None)
+            image = cv2.resize(current[1], (width, height), interpolation=cv2.INTER_AREA)
+            frame = av.VideoFrame.from_ndarray(image, format='bgr24')
+            frame.pts = i
+            frame.time_base = Fraction(1, fps)
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    finally:
+        container.close()
+        source.close()
+    return [height, width, 3]
+
+
+def build(root, output, fps):
+    paths = episodes(root)
+    output.mkdir(parents=True, exist_ok=False)
+    meta = output / 'meta'
+    meta.mkdir()
+    episode_rows, provenance, tasks = [], [], []
+    feature_specs = {}
+    total = 0
+    for index, directory in enumerate(paths):
+        emit(f'读取 {directory.name}', episode=index + 1, total=len(paths))
+        reader = reader_for(directory)
+        types = {t.name: t.type for t in reader.get_all_topics_and_types()}
+        cameras = image_topics(types)
+        numeric, names = numeric_streams(directory, types)
+        # Obtain receive-time bounds without retaining image payloads in memory.
+        starts, ends = [], []
+        topics = set(cameras[k][0] for k in cameras) | set(numeric)
+        if not topics:
+            raise ValueError(f'{directory.name}: 没有可预览的图像或关节话题')
+        reader = reader_for(directory, topics)
+        while reader.has_next():
+            _, _, stamp = reader.read_next()
+            if not starts:
+                starts.append(int(stamp))
+            ends[:] = [int(stamp)]
+        if not starts:
+            raise ValueError(f'{directory.name}: bag 为空')
+        origin, end = starts[0], ends[0]
+        count = max(1, (end - origin) * fps // 1_000_000_000 + 1)
+        grid = [origin + i * 1_000_000_000 // fps for i in range(count)]
+        sidecar_path = root / f'{directory.name}.json' if directory != root else root / 'episode.json'
+        sidecar = json.loads(sidecar_path.read_text()) if sidecar_path.is_file() else {}
+        task = str(sidecar.get('task') or 'ROS 2 bag preview')
+        if task not in tasks:
+            tasks.append(task)
+        columns = {
+            'timestamp': pa.array([i / fps for i in range(count)], pa.float32()),
+            'frame_index': pa.array(range(count), pa.int64()),
+            'episode_index': pa.array([index] * count, pa.int64()),
+            'index': pa.array(range(total, total + count), pa.int64()),
+            'task_index': pa.array([tasks.index(task)] * count, pa.int64()),
+        }
+        specs = {}
+        if STATE in numeric:
+            values = sample(numeric[STATE], grid)
+            columns['observation.state'] = pa.array(values, pa.list_(pa.float32(), len(values[0])))
+            specs['observation.state'] = {'dtype': 'float32', 'shape': [len(values[0])], 'names': names}
+        if ARM in numeric and GRIPPER in numeric:
+            arm, grip = sample(numeric[ARM], grid, True), sample(numeric[GRIPPER], grid, True)
+            columns['action'] = pa.array([a + g for a, g in zip(arm, grip)], pa.list_(pa.float32(), 6))
+            specs['action'] = {'dtype': 'float32', 'shape': [6], 'names': JOINT_NAMES}
+        else:
+            for topic, key in ((ARM, 'action.arm'), (GRIPPER, 'action.gripper')):
+                if topic in numeric:
+                    values = sample(numeric[topic], grid, True)
+                    columns[key] = pa.array(values, pa.list_(pa.float32(), len(values[0])))
+                    specs[key] = {'dtype': 'float32', 'shape': [len(values[0])], 'names': None}
+        for camera, (topic, kind) in cameras.items():
+            emit(f'{directory.name}: 生成 {camera} 预览', episode=index + 1, total=len(paths))
+            key = f'observation.images.{camera}'
+            relative = f'videos/chunk-{index // 1000:03d}/{key}/episode_{index:06d}.mp4'
+            shape = encode_preview(directory, topic, kind, output / relative, grid, fps,
+                                   feature_specs.get(key, {}).get('shape'))
+            specs[key] = {'dtype': 'video', 'shape': shape, 'names': ['height', 'width', 'channel'],
+                          'info': {'video.fps': fps, 'video.codec': 'h264', 'video.pix_fmt': 'yuv420p', 'video.is_depth_map': False}}
+        for key, spec in specs.items():
+            if key in feature_specs and spec != feature_specs[key]:
+                raise ValueError(f'{directory.name}: {key} 的结构与其他 Episode 不一致')
+            feature_specs[key] = spec
+        data_path = output / f'data/chunk-{index // 1000:03d}/episode_{index:06d}.parquet'
+        data_path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table(columns), data_path)
+        episode_rows.append({'episode_index': index, 'length': count, 'tasks': [task]})
+        provenance.append({'episode_index': index, 'source_episode': directory.relative_to(root).as_posix(),
+                           'source_start_ns': origin, 'source_end_ns': end, 'topics': types,
+                           'cameras': {key: value[0] for key, value in cameras.items()}})
+        total += count
+    for key in ('timestamp', 'frame_index', 'episode_index', 'index', 'task_index'):
+        feature_specs[key] = {'dtype': 'float32' if key == 'timestamp' else 'int64', 'shape': [1], 'names': None}
+    info = {'codebase_version': 'v2.1', 'robot_type': 'rosbag2', 'source_format': 'rosbag2', 'preview_only': True,
+            'total_episodes': len(paths), 'total_frames': total, 'total_tasks': len(tasks),
+            'total_videos': sum(len(p['cameras']) for p in provenance), 'total_chunks': math.ceil(len(paths) / 1000),
+            'chunks_size': 1000, 'fps': fps, 'splits': {'train': f'0:{len(paths)}'},
+            'data_path': 'data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet',
+            'video_path': 'videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4',
+            'features': feature_specs}
+    (meta / 'info.json').write_text(json.dumps(info, ensure_ascii=False))
+    (meta / 'episodes.jsonl').write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in episode_rows))
+    (meta / 'tasks.jsonl').write_text(''.join(json.dumps({'task_index': i, 'task': task}, ensure_ascii=False) + '\n' for i, task in enumerate(tasks)))
+    (meta / 'rosbag_preview.json').write_text(json.dumps({'version': PREVIEW_VERSION, 'episodes': provenance,
+        'depth_display_range_metres': [0, 5], 'sampling': 'bag receive clock; nearest state, previous command; videos hold last image, first image before stream starts',
+        'training_export': False}, ensure_ascii=False, indent=2))
+    emit('ROS 2 bag 预览已就绪', episodes=len(paths), frames=total)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--input', required=True, type=Path)
+    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--fps', type=int, default=15)
+    args = parser.parse_args()
+    if not 1 <= args.fps <= 30:
+        parser.error('fps must be 1..30')
+    build(args.input.resolve(), args.output, args.fps)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        emit(str(error), error=True)
+        sys.exit(1)

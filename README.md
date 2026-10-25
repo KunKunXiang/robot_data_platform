@@ -54,7 +54,7 @@ cd ~/robot_data_platform
 ./start_data_platform.sh
 ```
 
-该脚本不会启动机械臂驱动和 ROS2 控制桥，服务端以 `DATA_ONLY=1` 运行，遥操作与实机录制不可用，其余数据能力不变。
+该脚本不会启动机械臂驱动和 ROS2 控制桥，服务端以 `DATA_ONLY=1` 运行，遥操作不可用；若启动环境已加载 ROS 2，仍可订阅现有话题录制 bag。
 
 Robot Server 通过 `/cameraN/preview/compressed` 接收预览：camera1/2 是 GMSL 双目（640×360、约 20 Hz），camera3/4 是两路 USB 相机（MJPG 直转，约 9 Hz）。录制 ROS bag 时 camera1/2 用 `/cameraN/image_h264`（4K H264，双路约 8 MB/s，实测满 30 Hz），camera3/4 用 `/cameraN/image_raw/compressed`（MJPG 原样，约 260 KB/帧）。raw 720p 双路需要 165 MB/s，实测会掉到 23~25 Hz，因此不再作为默认录制源。
 
@@ -130,11 +130,11 @@ Follower 串口由机器人主机上的 ROS2 hardware plugin 打开。控制来�
 - `主臂串口`：Leader 连接机器人主机。
 - `网页串口`：Leader 连接操作电脑，由 Chrome/Edge Web Serial 读取，经 WebRTC 或 WebSocket 发送到机器人主机。
 
-启动遥操作并确认关节和画面持续更新后即可开始录制。
+点击“启动遥操作”后，浏览器会弹出主臂串口选择框；选定并校验串口后启动控制。ROS bag 录制可独立使用，无需先启动遥操作。
 
 ## 数据采集
 
-在“遥操作”页面右侧填写数据集名称、任务、FPS 和 Episode 参数：
+在概览页右侧填写数据集名称、任务和 Episode 参数。录制直接订阅所选 ROS 话题，不依赖遥操作、网页相机预览或关节反馈的新鲜度；暂未发布的话题会等待数据。停止遥操作不会停止独立的录制任务，请使用录制面板保存或结束任务：
 
 1. 在录制面板勾选要录制的话题（默认勾选 `/joint_states`、两个控制器命令和两路 `image_h264`，面板会显示每个话题的实测频率），再点击“开始录制”。
 2. 完成动作后点击“停止并保存”。
@@ -164,6 +164,30 @@ Follower 串口由机器人主机上的 ROS2 hardware plugin 打开。控制来�
 | `RECORDING_MAX_CAMERA_SKEW_MS` | `100` | 两路相机最大时间差 |
 | `DATASET_STREAMING_ENCODING` | `auto` | LeRobot 0.5+ 实时视频编码策略 |
 | `DATASET_VIDEO_CODEC` | `auto` | 视频编码器 |
+
+## 在 LeRobot Studio 中预览 ROS 2 bag
+
+在数据管理中选择 ROS 2 bag 数据集，点击 Studio 即可打开。支持本平台的
+`episode_0000/` 多 Episode 目录，也支持数据集根目录直接包含 ROS 2 MCAP 或
+SQLite3 bag（分片录制需保留 `metadata.yaml`）。
+
+首次打开会显示准备进度，服务器将关节曲线与视频生成到数据集
+`.lerobot-web/studio-rosbag/` 的独立缓存；之后可复用。源 bag 或 Episode 任务信息
+变化后会生成新版本。正在录制的数据集需先结束录制。
+
+- 读取 `/joint_states` 和已录制的机械臂 / 夹爪命令，缺少命令时仍可预览。
+- 支持 raw Image、JPEG / PNG CompressedImage，以及本平台无 B 帧的 H264 相机流。
+- 支持 `16UC1` / `mono16`（毫米）及 `32FC1`（米）原始深度图的伪彩色预览；
+  固定显示 0–5 米，无效值显示黑色。`compressedDepth` 暂不支持，会给出明确错误。
+- 预览视频限制在 960×540 以内，统一为 15 FPS。按 bag 接收时间对齐：
+  关节反馈取最近值，控制命令保持前值，图像保持前帧；图像起止之外保持首末帧。
+  没有历史命令的位置记为 NaN，不用关节反馈伪造 action。
+- 此入口用于查看与同步回放，关闭训练数据导出。完整精度的深度信息始终保留在
+  原始 bag；LeRobot 训练数据应在其他电脑上转换。
+
+预览解释器使用 `PYTHON_PATH`，需同时能加载 ROS 2 Humble 的 Python 模块和
+`pyarrow`、`numpy`、`opencv-python`、`av`（含 libx264）。从已加载 ROS 2 环境的
+平台启动脚本运行即可沿用 ROS 路径；缺少依赖时，Studio 会显示服务端错误。
 
 ## ROS bag 转 LeRobot ACT 数据集
 

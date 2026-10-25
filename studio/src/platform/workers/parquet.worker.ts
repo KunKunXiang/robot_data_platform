@@ -97,7 +97,8 @@ function getNumericWidth(
 
 function toNumericValue(value: unknown): number {
   if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : 0;
+    // Missing ROS command samples use NaN; keep gaps instead of drawing zero targets.
+    return Number.isFinite(value) || Number.isNaN(value) ? value : 0;
   }
   if (typeof value === 'bigint') {
     return Number(value);

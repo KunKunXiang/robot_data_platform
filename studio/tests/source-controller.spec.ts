@@ -540,3 +540,60 @@ describe('SourceController history / popstate', () => {
     openSpy.mockRestore();
   });
 });
+
+describe('ROS bag manifest preparation', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('window', {
+      location: { origin: 'http://localhost', pathname: '/studio/', search: '' },
+      history: { pushState: vi.fn(), replaceState: vi.fn() },
+    });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it('polls preparation, reports progress and initializes only when files are ready', async () => {
+    const { deps, initialize } = createDeps();
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce({ ok: true, status: 202, json: async () => ({ status: 'preparing', message: '生成深度预览' }) })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ name: 'bag', files: [{ logicalPath: 'meta/info.json', url: '/studio-files/bag/meta/info.json?preview=abc' }] }) });
+    vi.stubGlobal('fetch', fetcher);
+    const controller = new SourceController(deps);
+    const opening = controller.openManifest('/api/datasets/bag/studio-manifest');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(initialize).not.toHaveBeenCalled();
+    expect(deps.upsertTask).toHaveBeenCalledWith(expect.objectContaining({ message: '生成深度预览' }));
+    await vi.advanceTimersByTimeAsync(1000);
+    await opening;
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(String(fetcher.mock.calls[0][0])).toContain('retry=1');
+    expect(String(fetcher.mock.calls[1][0])).not.toContain('retry=1');
+    expect(initialize).toHaveBeenCalledTimes(1);
+    expect(deps.failTask).not.toHaveBeenCalled();
+  });
+
+  it('shows the storage/decoder error returned by the server', async () => {
+    const { deps, initialize } = createDeps();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 422, json: async () => ({ error: '不支持的深度编码' }) }));
+    await new SourceController(deps).openManifest('/api/datasets/bag/studio-manifest');
+    expect(deps.failTask).toHaveBeenCalledWith('open-manifest', '不支持的深度编码');
+    expect(initialize).not.toHaveBeenCalled();
+  });
+
+  it('stops polling a previous bag when a different dataset opens', async () => {
+    const { deps, initialize } = createDeps();
+    const fetcher = vi.fn().mockResolvedValue({ ok: true, status: 202, json: async () => ({ status: 'preparing' }) });
+    vi.stubGlobal('fetch', fetcher);
+    const controller = new SourceController(deps);
+    const opening = controller.openManifest('/api/datasets/bag/studio-manifest');
+    await vi.advanceTimersByTimeAsync(0);
+    await controller.openDirectoryHandle({ name: 'other' } as FileSystemDirectoryHandle);
+    await vi.advanceTimersByTimeAsync(1000);
+    await opening;
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(initialize).toHaveBeenCalledTimes(1);
+  });
+});

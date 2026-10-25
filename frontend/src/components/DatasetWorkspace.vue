@@ -33,7 +33,7 @@
             <div class="reference-card-heading"><div><h3>{{ item.name }}</h3><p>{{ item.robotType || "so101_follower" }}</p></div><span :class="['reference-status', datasetStatusClass(item)]"><i></i>{{ datasetStatusText(item) }}</span></div>
             <div class="reference-card-stats"><div><strong>{{ item.totalEpisodes }}</strong><span>段采集</span></div><div><strong>{{ item.cameras.length }}</strong><span>路相机</span></div><div><strong>{{ datasetQualityScore(item) }}</strong><span>质量分</span></div></div>
             <div class="reference-card-quality"><div class="reference-quality-ring" :style="qualityRingStyle(item)"><span>{{ datasetQualityScore(item) }}</span></div><span>质量评分</span><time>更新于<br /><b>{{ formatDate(item.modifiedAt) }}</b></time></div>
-            <div class="reference-card-footer"><button class="reference-view-button" type="button" @click="openStudio(item)">◉ <span>Studio 编辑</span></button><button class="reference-delete-button" type="button" :aria-label="`删除 ${item.name}`" @click="openDeleteDataset(item)">⌫</button></div>
+            <div class="reference-card-footer"><button class="reference-view-button" type="button" @click="openStudio(item)">◉ <span>Studio 预览</span></button><button class="reference-delete-button" type="button" :aria-label="`删除 ${item.name}`" @click="openDeleteDataset(item)">⌫</button></div>
           </article>
         </div>
         <div v-else class="reference-empty"><span>□</span><strong>未找到匹配的数据集</strong><small>请调整搜索词或筛选条件</small></div>

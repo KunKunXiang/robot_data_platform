@@ -77,8 +77,8 @@
           </section>
         </section>
         <aside class="right-rail" aria-label="采集控制">
-          <section class="panel recorder" aria-label="数据录制"><RecordingPanel :recording="recording" :running="running" :busy="recordingPending" @start="handleRecordingStart" @next="handleRecordingNext" @begin="handleRecordingBegin" @retry="handleRecordingRetry" @finish="handleRecordingFinish" @cancel="handleRecordingCancel" /></section>
-          <section class="panel ctrl" aria-label="机械臂连接"><ControlPanel :ports="ports" :detected-cameras="detectedCameras" :active-cameras="activeCameras" :camera-switchable="cameraSwitchable" :running="running" :busy="actionPending" :serial-connected="serialConnected" :serial-error="serialError" :control-latency="metrics.controlLatency" @refresh="fetchPorts" @start="handleStart" @stop="handleStop" @switch-camera="handleSwitchCamera" @swap-camera-views="handleSwapCameraViews" @connect-leader="handleConnectLeader" @disconnect-leader="disconnectLeader" /></section>
+          <section class="panel recorder" aria-label="数据录制"><RecordingPanel :recording="recording" :busy="recordingPending" @start="handleRecordingStart" @next="handleRecordingNext" @begin="handleRecordingBegin" @retry="handleRecordingRetry" @finish="handleRecordingFinish" @cancel="handleRecordingCancel" /></section>
+          <section class="panel ctrl" aria-label="机械臂连接"><ControlPanel :ports="ports" :detected-cameras="detectedCameras" :active-cameras="activeCameras" :camera-switchable="cameraSwitchable" :running="running" :busy="actionPending" :serial-error="serialError" :control-latency="metrics.controlLatency" @refresh="fetchPorts" @start="handleStart" @stop="handleStop" @switch-camera="handleSwitchCamera" @swap-camera-views="handleSwapCameraViews" /></section>
         </aside>
       </main>
       <div v-else-if="workspace === 'motors'" class="route-view">
@@ -426,45 +426,43 @@ function sendMotorAction(message: object) {
 
 async function handleStart(config: Record<string, unknown>) {
   if (actionPending.value || running.value) return;
-  // 前端 camelCase -> 后端 snake_case
-  const payload = {
-    follower_port: config.followerPort,
-    follower_id: config.followerId,
-    leader_port: config.leaderPort,
-    leader_id: config.leaderId,
-    fps: config.fps,
-    remote_leader: config.remoteLeader,
-    // 机器人本地 USB 摄像头：/dev/video0 对应 OpenCV 索引 0。
-    // 摄像头由 robot-server 的独立 camera_stream 进程采集，避免和遥操作进程抢占设备。
-    camera_index: config.cameraIndex,
-  };
   actionPending.value = true;
-  log("正在启动遥操作...");
+  let connectedForStart = false;
   try {
+    if (config.commandSource === "web" && !serialConnected.value) {
+      log("请选择主臂串口...");
+      await connectLeader(String(config.leaderId || ""), Number(config.fps || 60));
+      connectedForStart = true;
+    }
+    const payload = {
+      follower_port: config.followerPort,
+      follower_id: config.followerId,
+      leader_port: config.leaderPort,
+      leader_id: config.leaderId,
+      fps: config.fps,
+      remote_leader: config.remoteLeader,
+      camera_index: config.cameraIndex,
+    };
+    log("正在启动遥操作...");
     const res = await fetch("/api/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     const data = await res.json();
-    if (data.ok) {
-      log("遥操作已启动");
+    if (!res.ok || !data.ok) throw new Error(data.error || `启动失败，状态码 ${res.status}`);
+    log("遥操作已启动");
+  } catch (cause) {
+    if (connectedForStart) await disconnectLeader();
+    if (cause instanceof DOMException && cause.name === "NotFoundError") {
+      log("已取消选择主臂串口");
     } else {
-      log("启动失败: " + data.error);
+      const message = cause instanceof Error ? cause.message : String(cause);
+      log(`启动遥操作失败: ${message}`);
+      frontError.value = `启动遥操作失败: ${message}`;
     }
-  } catch (e) {
-    log("请求失败: " + e);
   } finally {
     actionPending.value = false;
-  }
-}
-
-async function handleConnectLeader(config: { leaderId: string; fps: number }) {
-  try { await connectLeader(config.leaderId, config.fps); }
-  catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    log("连接主臂失败: " + message);
-    frontError.value = `连接主臂失败: ${message}`;
   }
 }
 

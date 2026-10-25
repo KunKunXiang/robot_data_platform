@@ -15,6 +15,7 @@ const crypto_1 = __importDefault(require("crypto"));
 const child_process_1 = require("child_process");
 const robotBridge_1 = require("./robotBridge");
 const bagRecorder_1 = require("./bagRecorder");
+const studioRosbag_1 = require("./studioRosbag");
 const streams_1 = require("./streams");
 const rtcGateway_1 = require("./rtcGateway");
 const gstreamerCameraBridge_1 = require("./gstreamerCameraBridge");
@@ -52,7 +53,7 @@ const DATASET_ROOT = path_1.default.resolve(process.env.DATASET_ROOT || (fs_1.de
     : DEFAULT_DATASET_ROOT));
 const ENABLE_CAMERA = process.env.ENABLE_CAMERA !== "0" && process.env.ENABLE_CAMERA !== "false";
 // 仅数据平台模式：不连接任何机械臂，不启动 ROS2 桥接，也不占用串口。
-// 数据管理、回放和审核仍然可用，遥操作与实机录制不可用。
+// 数据管理、回放和审核仍然可用；ROS bag 订阅录制只需要可用的 ROS 环境。
 const DATA_ONLY = process.env.DATA_ONLY === "1" || process.env.DATA_ONLY === "true";
 // ROS compressed image topics are the canonical camera source. CAMERA_SOURCE=usb
 // remains available for deployments that need direct GStreamer capture.
@@ -447,7 +448,6 @@ function stopTeleop() {
     if (!bridge || !bridge.isRunning())
         return false;
     stopPlayback();
-    requestRecordingSave();
     stopping = true;
     bridge.stop();
     broadcastControl({ type: "status", running: false });
@@ -823,33 +823,10 @@ function finalizeRecordingSidecar(endedAt) {
         console.error("[Server] 写入录制元数据失败:", error);
     }
 }
-// 左右目同步性用采集时间戳判断；任一路缺失时返回 0，退回到只看新鲜度。
-function stereoCaptureSkewMs() {
-    if (cameraCaptureAt <= 0 || camera2CaptureAt <= 0)
-        return 0;
-    return Math.abs(cameraCaptureAt - camera2CaptureAt);
-}
-function captureReady() {
-    const now = Date.now();
-    return Boolean(latestObservation
-        && hasCompleteCaptureJoints(latestObservation)
-        && now - latestObservationAt <= RECORDING_MAX_SENSOR_AGE_MS
-        && latestCameraFrame
-        && latestCamera2Frame
-        && now - cameraLastFrameAt <= RECORDING_MAX_SENSOR_AGE_MS
-        && now - camera2LastFrameAt <= RECORDING_MAX_SENSOR_AGE_MS
-        && stereoCaptureSkewMs() <= RECORDING_MAX_CAMERA_SKEW_MS);
-}
+// ROS bag recording is independent of the control bridge and browser previews.
 function startRecordingEpisode(session) {
-    if (!session.active || !bridge?.isRunning() || stopping)
+    if (!session.active || shuttingDown)
         return false;
-    if (!captureReady()) {
-        recordingSession = null;
-        session.active = false;
-        recordingStatus = { ...recordingStatus, state: "error", error: "下一轮无法开始：实时关节或双路相机数据已过期" };
-        publishRecordingStatus();
-        return false;
-    }
     const episode = session.nextEpisode;
     const datasetDir = path_1.default.join(DATASET_ROOT, session.dataset);
     const episodeDir = path_1.default.join(datasetDir, `episode_${String(episode).padStart(4, "0")}`);
@@ -2288,6 +2265,7 @@ const STUDIO_CONTENT_TYPES = {
     ".txt": "text/plain",
     ".csv": "text/csv",
 };
+const studioRosbagPreview = new studioRosbag_1.StudioRosbagPreview(PYTHON_PATH, path_1.default.join(BRIDGE_DIR, "rosbag_studio_preview.py"));
 // 返回数据集的文件清单，供 LeRobot Studio 按需流式加载（视频走 HTTP Range，无需整包下载）。
 app.get("/api/datasets/:dataset/studio-manifest", (req, res) => {
     const dataset = cleanDatasetName(req.params.dataset);
@@ -2301,6 +2279,26 @@ app.get("/api/datasets/:dataset/studio-manifest", (req, res) => {
         return;
     }
     try {
+        let viewRoot = fs_1.default.realpathSync(root);
+        let previewVersion = "";
+        if (!fs_1.default.existsSync(path_1.default.join(root, "meta/info.json")) && studioRosbagPreview.isBag(root)) {
+            if (recordingStatus.dataset === dataset && ["preparing", "recording", "saving"].includes(recordingStatus.state)) {
+                res.status(409).json({ ok: false, error: "请结束当前录制后再打开 ROS bag 预览" });
+                return;
+            }
+            const preview = studioRosbagPreview.ensure(viewRoot, req.query.retry === "1");
+            if (preview.state === "error") {
+                res.status(422).json({ ok: false, error: preview.message });
+                return;
+            }
+            if (preview.state !== "ready" || !preview.root) {
+                res.status(202).setHeader("Retry-After", "1");
+                res.json({ ok: true, status: "preparing", sourceFormat: "rosbag2", message: preview.message });
+                return;
+            }
+            viewRoot = preview.root;
+            previewVersion = preview.fingerprint;
+        }
         const files = [];
         const walk = (dir, prefix) => {
             for (const entry of fs_1.default.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -2317,15 +2315,15 @@ app.get("/api/datasets/:dataset/studio-manifest", (req, res) => {
                     const ext = path_1.default.extname(entry.name).toLowerCase();
                     files.push({
                         logicalPath: rel,
-                        url: `/studio-files/${encodeURIComponent(dataset)}/${rel.split("/").map(encodeURIComponent).join("/")}`,
+                        url: `/studio-files/${encodeURIComponent(dataset)}/${rel.split("/").map(encodeURIComponent).join("/")}${previewVersion ? `?preview=${previewVersion}` : ""}`,
                         sizeBytes: size,
                         ...(STUDIO_CONTENT_TYPES[ext] ? { contentType: STUDIO_CONTENT_TYPES[ext] } : {}),
                     });
                 }
             }
         };
-        walk(fs_1.default.realpathSync(root), "");
-        res.json({ ok: true, name: dataset, files });
+        walk(viewRoot, "");
+        res.json({ ok: true, name: dataset, ...(previewVersion ? { sourceFormat: "rosbag2", previewOnly: true } : {}), files });
     }
     catch (error) {
         res.status(500).json({ ok: false, error: error instanceof Error ? error.message : "读取数据集失败" });
@@ -2347,12 +2345,15 @@ app.get("/studio-files/:dataset/*splat", (req, res) => {
         return;
     }
     try {
-        const root = fs_1.default.realpathSync(datasetPath(dataset));
+        const datasetRoot = fs_1.default.realpathSync(datasetPath(dataset));
+        const root = typeof req.query.preview === "string"
+            ? studioRosbagPreview.cachedRoot(datasetRoot, req.query.preview)
+            : datasetRoot;
         const requested = fs_1.default.realpathSync(path_1.default.resolve(root, splat));
         if (!requested.startsWith(root + path_1.default.sep))
             throw new Error("文件路径越界");
         res.setHeader("Cache-Control", "private, max-age=3600");
-        res.sendFile(requested, (error) => {
+        res.sendFile(requested, { dotfiles: "allow" }, (error) => {
             if (!error || res.headersSent)
                 return;
             res.status(404).json({ ok: false, error: "找不到文件" });
@@ -3841,14 +3842,6 @@ app.get("/api/ros/topic-rates", (req, res) => {
     });
 });
 app.post("/api/recording/start", (req, res) => {
-    if (evaluationProcesses.size > 0) {
-        res.status(409).json({ ok: false, error: "模型评估正在占用机械臂和摄像头" });
-        return;
-    }
-    if (!bridge?.isRunning() || stopping) {
-        res.status(409).json({ ok: false, error: "请先启动遥操作" });
-        return;
-    }
     if (recordingIsActive() || recorder?.isRunning()) {
         res.status(409).json({ ok: false, error: "录制任务已在运行" });
         return;
@@ -3881,21 +3874,6 @@ app.post("/api/recording/start", (req, res) => {
     }
     if (!Number.isInteger(plannedEpisodes) || plannedEpisodes < 1 || plannedEpisodes > 1000 || (!continuous && (!Number.isInteger(requestedEpisodeTime) || requestedEpisodeTime < 1 || requestedEpisodeTime > 3600))) {
         res.status(400).json({ ok: false, error: "计划轮数或单轮时长无效" });
-        return;
-    }
-    const now = Date.now();
-    if (!latestObservation
-        || !hasCompleteCaptureJoints(latestObservation)
-        || now - latestObservationAt > RECORDING_MAX_SENSOR_AGE_MS) {
-        res.status(409).json({ ok: false, error: "没有收到实时关节状态和动作，无法开始录制" });
-        return;
-    }
-    if (!latestCameraFrame
-        || !latestCamera2Frame
-        || now - cameraLastFrameAt > RECORDING_MAX_SENSOR_AGE_MS
-        || now - camera2LastFrameAt > RECORDING_MAX_SENSOR_AGE_MS
-        || stereoCaptureSkewMs() > RECORDING_MAX_CAMERA_SKEW_MS) {
-        res.status(409).json({ ok: false, error: "录制需要两路实时摄像头画面" });
         return;
     }
     const datasetDir = path_1.default.join(DATASET_ROOT, dataset);
@@ -4132,7 +4110,7 @@ app.get("/api/calibration/follower", (_req, res) => {
 // 启动遥操作
 app.post("/api/start", async (req, res) => {
     if (DATA_ONLY) {
-        res.status(409).json({ ok: false, error: "当前为仅数据平台模式（DATA_ONLY=1），未连接机械臂；遥操作与实机录制不可用" });
+        res.status(409).json({ ok: false, error: "当前为仅数据平台模式（DATA_ONLY=1），未连接机械臂；遥操作不可用" });
         return;
     }
     if (evaluationProcesses.size > 0) {
@@ -4173,8 +4151,12 @@ app.post("/api/start", async (req, res) => {
         res.status(400).json({ ok: false, error: "FPS 必须是 1-60 之间的整数" });
         return;
     }
-    // 驱动侧急停由 bridge 在会话开始时自动解除（它自己就是 ROS 节点，不依赖
-    // 额外进程，也不会因为 DDS 发现未完成而丢消息）。
+    if (!USE_ROS2_CONTROL) {
+        // 驱动侧的急停是锁存的：开始控制前先显式解除，避免上一次急停后无法动作。
+        await releaseDriverTorque(false).catch((error) => {
+            console.warn("[Control] 解除驱动急停失败:", error instanceof Error ? error.message : String(error));
+        });
+    }
     if (hardwareReleased) {
         try {
             if (USE_ROS2_CONTROL) {
@@ -4241,8 +4223,6 @@ app.post("/api/start", async (req, res) => {
         // 旧进程的退出不能影响之后启动的新进程。
         if (bridge === startedBridge) {
             const wasRequested = stopping;
-            if (!wasRequested)
-                requestRecordingSave();
             bridge = null;
             stopping = false;
             remoteLeaderActive = false;
@@ -4293,8 +4273,7 @@ app.post("/api/stop", (req, res) => {
 });
 function releaseDriverTorque(engage = true) {
     return new Promise((resolve, reject) => {
-        (0, child_process_1.execFile)("ros2", ["topic", "pub", "--once", "--wait-matching-subscriptions", "1",
-            "/so101/estop", "std_msgs/msg/Bool", `{data: ${engage}}`], { timeout: 4000, maxBuffer: 1024 * 1024 }, (error, _stdout, stderr) => {
+        (0, child_process_1.execFile)("ros2", ["topic", "pub", "--once", "/so101/estop", "std_msgs/msg/Bool", `{data: ${engage}}`], { timeout: 5000, maxBuffer: 1024 * 1024 }, (error, _stdout, stderr) => {
             if (error) {
                 reject(new Error(stderr.trim().split("\n").pop() || error.message));
                 return;

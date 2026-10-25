@@ -413,7 +413,7 @@ export function useWebSocket() {
     streamWs.onclose = () => {
       metrics.value = { ...metrics.value, streamConnected: false };
       streamWs = null;
-      if (!disposed && !rtcVideoOpen && streamReconnectTimer === null) {
+      if (!disposed && streamReconnectTimer === null) {
         streamReconnectTimer = window.setTimeout(() => {
           streamReconnectTimer = null;
           connectStream();
@@ -513,10 +513,9 @@ export function useWebSocket() {
         if (mid === videoMids.camera2) camera2Stream.value = new MediaStream([track]);
         activeVideoMids.add(mid);
         rtcVideoOpen = true;
-        if (activeVideoMids.size === 2) {
-          if (streamReconnectTimer) { clearTimeout(streamReconnectTimer); streamReconnectTimer = null; }
-          streamWs?.close();
-        }
+        // WebRTC carries cameras 1/2 only. Cameras 3/4 still need the
+        // video WebSocket, including its reconnect timer, while RTC is active.
+        connectStream();
       };
       const installTrack = (mid: string, track: MediaStreamTrack) => {
         if (!videoMids) { pendingTracks.set(mid, track); return; }

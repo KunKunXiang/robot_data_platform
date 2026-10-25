@@ -185,6 +185,8 @@ export function useLeaderSerial(
     if (!serial) throw new Error("当前浏览器不支持 Web Serial；请使用 Chrome 或 Edge，并通过 HTTPS 访问。");
     if (!leaderId) throw new Error("请填写 Leader ID");
     error.value = null;
+    // Open the browser chooser during the click gesture, before any network request.
+    const selectedPort = await serial.requestPort();
     const calibrationResponse = await fetch(`/api/calibration/leader/${encodeURIComponent(leaderId)}`);
     const calibrationJson = await calibrationResponse.json();
     if (!calibrationResponse.ok || !calibrationJson.ok) throw new Error(calibrationJson.error || "无法加载 Leader 标定");
@@ -192,7 +194,7 @@ export function useLeaderSerial(
     if (!names.every((name) => calibration[name])) throw new Error("Leader 标定缺少关节数据");
 
     try {
-      port = await serial.requestPort();
+      port = selectedPort;
       await port.open({ baudRate: 1_000_000, bufferSize: 1024 });
       reader = port.readable?.getReader() || null;
       writer = port.writable?.getWriter() || null;

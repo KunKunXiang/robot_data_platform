@@ -29,9 +29,19 @@ def dataset_dirs(root: Path) -> list[Path]:
     )
 
 
+def bag_episode_dirs(dataset_root: Path) -> list[Path]:
+    def has_bag(directory):
+        return any(p.is_file() and not p.is_symlink() and p.suffix in (".mcap", ".db3") for p in directory.iterdir())
+    if has_bag(dataset_root):
+        return [dataset_root]
+    return sorted((p for p in dataset_root.iterdir() if p.is_dir() and not p.is_symlink()
+                   and p.name.startswith("episode_") and p.name[8:].isdigit() and has_bag(p)),
+                  key=lambda p: int(p.name[8:]))
+
+
 def is_rosbag_dataset(dataset_root: Path) -> bool:
     try:
-        return any(item.is_dir() and item.name.startswith("episode_") for item in dataset_root.iterdir())
+        return bool(bag_episode_dirs(dataset_root))
     except OSError:
         return False
 
@@ -67,7 +77,7 @@ def directory_size(directory: Path) -> int:
 
 def dataset_summary(dataset_root: Path) -> dict:
     if not (dataset_root / "meta" / "info.json").is_file():
-        episodes = sorted(item for item in dataset_root.iterdir() if item.is_dir() and item.name.startswith("episode_"))
+        episodes = bag_episode_dirs(dataset_root)
         total_frames = 0
         for episode in episodes:
             manifest = read_json(episode / "video_manifest.json", {})
@@ -278,11 +288,11 @@ def dataset_quality(dataset_root: Path) -> dict:
 def dataset_detail(dataset_root: Path) -> dict:
     if not (dataset_root / "meta" / "info.json").is_file():
         rows = []
-        for directory in sorted(item for item in dataset_root.iterdir() if item.is_dir() and item.name.startswith("episode_")):
+        for directory in bag_episode_dirs(dataset_root):
             sidecar = read_json(dataset_root / f"{directory.name}.json", {})
             manifest = read_json(directory / "video_manifest.json", {})
             try:
-                episode = int(directory.name.removeprefix("episode_"))
+                episode = 0 if directory == dataset_root else int(directory.name.removeprefix("episode_"))
             except ValueError:
                 continue
             started = sidecar.get("startedAt")

@@ -52,6 +52,9 @@ interface StudioManifestResponse {
   ok?: boolean;
   name?: string;
   files: StudioManifestFile[];
+  status?: string;
+  message?: string;
+  error?: string;
 }
 
 export interface SourceControllerDeps {
@@ -528,11 +531,25 @@ export class SourceController {
         message: this.tDefault('dialogs.remoteArchive.preflight'),
       });
 
-      const res = await fetch(url, { headers: { Accept: 'application/json' } });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} loading manifest`);
+      let payload: StudioManifestResponse;
+      let firstRequest = true;
+      for (;;) {
+        if (!this.isOpenCurrent(generation)) return;
+        const requestUrl = new URL(url, window.location.origin);
+        // Reopening a failed preview explicitly retries; polling never restarts a job.
+        if (firstRequest) requestUrl.searchParams.set('retry', '1');
+        firstRequest = false;
+        const res = await fetch(requestUrl.toString(), { headers: { Accept: 'application/json' } });
+        payload = (await res.json()) as StudioManifestResponse;
+        if (!this.isOpenCurrent(generation)) return;
+        if (!res.ok) throw new Error(payload.error || `HTTP ${res.status} loading manifest`);
+        if (res.status !== 202) break;
+        this.deps.upsertTask({
+          id: taskId, phase: 'download', loaded: 0, total: 0,
+          message: payload.message || '正在准备 ROS 2 bag 预览…',
+        });
+        await new Promise((resolve) => setTimeout(resolve, 1000));
       }
-      const payload = (await res.json()) as StudioManifestResponse;
       if (!payload || !Array.isArray(payload.files)) {
         throw new Error('Invalid manifest payload');
       }

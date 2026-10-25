@@ -27,7 +27,7 @@
               <input v-model="selectedTopics" type="checkbox" :value="topic.name" :disabled="busy" />
               <code>{{ topic.name }}</code>
             </label>
-            <span class="hz" :class="{ silent: topic.hz < 1 }">{{ topic.hz >= 1 ? topic.hz.toFixed(1) + " Hz" : "无数据" }}</span>
+            <span class="hz" :class="{ silent: topic.hz < 1 }">{{ topic.hz >= 1 ? topic.hz.toFixed(1) + " Hz" : "等待数据" }}</span>
           </li>
         </ul>
         <p v-else class="topic-empty">{{ topicsLoading ? "正在测量话题频率…" : topicsError || "没有可录制的话题" }}</p>
@@ -35,8 +35,8 @@
       <p v-if="recording.error" class="error">{{ recording.error }}</p>
       <p v-else-if="recording.lastResult === 'saved'" class="saved">已保存 {{ recording.completedEpisodes }} 轮</p>
       <p v-else-if="recording.lastResult === 'discarded'" class="task">当前轮已丢弃，之前已保存的轮次保留</p>
-      <p v-else class="workflow-note">采集完成后可在“数据”中审核片段，深度编辑使用 LeRobot Studio。</p>
-      <button class="record" :disabled="!running || busy || !valid" @click="$emit('start', { ...form, topics: [...selectedTopics] })"><span>●</span>开始采集任务</button>
+      <p v-else class="workflow-note">直接录制所选 ROS 话题，无需启动遥操作；暂无数据的话题会等待发布。</p>
+      <button class="record" :disabled="busy || !valid" @click="$emit('start', { ...form, topics: [...selectedTopics] })"><span>●</span>开始采集任务</button>
     </template>
 
     <template v-else>
@@ -61,7 +61,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import type { RecordingStatus } from "../composables/useWebSocket";
 
-const props = defineProps<{ recording: RecordingStatus; running: boolean; busy: boolean }>();
+const props = defineProps<{ recording: RecordingStatus; busy: boolean }>();
 const emit = defineEmits<{
   start: [config: { dataset: string; task: string; plannedEpisodes: number; episodeTime: number; continuous: boolean; topics: string[] }];
   next: [];
@@ -112,10 +112,13 @@ async function refreshTopics() {
       const rateData = await rateResponse.json();
       if (rateData.ok) rates = rateData.rates || {};
     }
-    topicRows.value = candidates.map((topic) => ({ ...topic, hz: rates[topic.name]?.hz ?? 0 }));
-    const known = new Set(topicRows.value.map((topic) => topic.name));
-    const kept = selectedTopics.value.filter((name) => known.has(name));
-    selectedTopics.value = kept.length > 0 ? kept : topicRows.value.filter((topic) => topic.hz >= 1).map((topic) => topic.name);
+    const rows = candidates.map((topic) => ({ ...topic, hz: rates[topic.name]?.hz ?? 0 }));
+    const known = new Set(rows.map((topic) => topic.name));
+    // rosbag can subscribe before a publisher appears. Keep the user's selection.
+    for (const name of selectedTopics.value) {
+      if (!known.has(name)) rows.push({ name, type: "", hz: 0 });
+    }
+    topicRows.value = rows;
   } catch (cause) {
     topicsError.value = cause instanceof Error ? cause.message : String(cause);
   } finally {
@@ -169,7 +172,7 @@ const phaseText = computed(() => {
   if (props.recording.state === "saving") return "正在关闭 rosbag 并保存元数据…";
   return `第 ${props.recording.episode ?? "-"} / ${props.recording.plannedEpisodes} 轮 · ${props.recording.continuous ? "不限时录制" : `上限 ${props.recording.episodeTime} 秒`}`;
 });
-const stateText = computed(() => ({ idle: "待机", preparing: "准备中", recording: "录制中", saving: "保存中", ready: "等待开始", error: "异常" })[props.recording.state]);
+const stateText = computed(() => ({ idle: "可录制", preparing: "准备中", recording: "录制中", saving: "保存中", ready: "等待开始", error: "异常" })[props.recording.state]);
 </script>
 
 <style scoped>
@@ -178,6 +181,7 @@ const stateText = computed(() => ({ idle: "待机", preparing: "准备中", reco
 h2 { color: #292b2e; font-size: 13px; } .heading small { display: block; margin-top: 3px; color: #85898c; font-size: 9px; }
 .state { display: flex; align-items: center; gap: 5px; padding: 5px 9px; border-radius: 12px; color: #777b7e; background: #f0f1f1; font-size: 10px; font-weight: 650; white-space: nowrap; }
 .state i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.state.idle { color: #258260; background: #edf8f2; }
 .state.recording { color: #fff; background: #f04d52; } .state.recording i { animation: pulse 1s ease-in-out infinite; }
 .state.preparing, .state.saving, .state.ready { color: #a46b17; background: #fff5df; } .state.error, .error { color: #c9363b; }
 label { display: grid; gap: 4px; color: #616568; font-size: 10px; font-weight: 600; }

@@ -1,0 +1,129 @@
+"""Real ROS serialization/storage/decoder tests. Run in the ROS + data Python environment."""
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import av
+import cv2
+import numpy as np
+import pyarrow.parquet as pq
+import rosbag2_py
+from rclpy.serialization import serialize_message
+from sensor_msgs.msg import CompressedImage, Image, JointState
+from std_msgs.msg import Float64MultiArray
+
+from rosbag_studio_preview import build, colorize_depth, raw_image
+
+EPOCH = 1_700_000_000_000_000_000
+
+
+def fixture(directory, storage='mcap', images=True):
+    writer = rosbag2_py.SequentialWriter()
+    writer.open(rosbag2_py.StorageOptions(uri=str(directory), storage_id=storage), rosbag2_py.ConverterOptions('cdr', 'cdr'))
+    types = {'/joint_states': 'sensor_msgs/msg/JointState', '/arm_position_controller/commands': 'std_msgs/msg/Float64MultiArray', '/gripper_position_controller/commands': 'std_msgs/msg/Float64MultiArray'}
+    if images:
+        types.update({'/camera1/image_raw': 'sensor_msgs/msg/Image', '/camera2/image_h264': 'sensor_msgs/msg/CompressedImage',
+                      '/camera3/image_raw/compressed': 'sensor_msgs/msg/CompressedImage', '/camera4/depth/image_raw': 'sensor_msgs/msg/Image'})
+    for topic, kind in types.items():
+        writer.create_topic(rosbag2_py.TopicMetadata(name=topic, type=kind, serialization_format='cdr'))
+    codec = av.CodecContext.create('libx264', 'w')
+    codec.width, codec.height, codec.pix_fmt = 32, 24, 'yuv420p'
+    from fractions import Fraction
+    codec.time_base = Fraction(1, 5)
+    codec.options = {'preset': 'ultrafast', 'tune': 'zerolatency', 'x264-params': 'repeat-headers=1:bframes=0'}
+    for i in range(5):
+        stamp = EPOCH + i * 200_000_000
+        msg = JointState(name=['6', '3', '1', '5', '2', '4'], position=[float(int(k) + i) for k in ['6', '3', '1', '5', '2', '4']])
+        writer.write('/joint_states', serialize_message(msg), stamp)
+        if i > 0:
+            writer.write('/arm_position_controller/commands', serialize_message(Float64MultiArray(data=[float(i)] * 5)), stamp)
+            writer.write('/gripper_position_controller/commands', serialize_message(Float64MultiArray(data=[float(i) + .5])), stamp)
+        if images:
+            # RGB and depth have independent names and row layouts.
+            image = np.full((24, 32, 3), i * 40, np.uint8)
+            msg = Image(height=24, width=32, encoding='rgb8', step=96, data=image.tobytes())
+            writer.write('/camera1/image_raw', serialize_message(msg), stamp)
+            for packet in codec.encode(av.VideoFrame.from_ndarray(image, format='rgb24')):
+                msg = CompressedImage(format='h264', data=bytes(packet))
+                writer.write('/camera2/image_h264', serialize_message(msg), stamp)
+            encoded = cv2.imencode('.jpg', image)[1].tobytes()
+            writer.write('/camera3/image_raw/compressed', serialize_message(CompressedImage(format='jpeg', data=encoded)), stamp)
+            depth = np.full((24, 32), 1000 * i, dtype='<u2')
+            msg = Image(height=24, width=32, encoding='16UC1', step=64, data=depth.tobytes())
+            writer.write('/camera4/depth/image_raw', serialize_message(msg), stamp)
+    del writer
+
+
+def hashes(root):
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob('*') if p.is_file()}
+
+
+class PreviewTests(unittest.TestCase):
+    def test_mcap_multicamera_depth_and_numeric_alignment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'dataset'; root.mkdir()
+            fixture(root / 'episode_0007')
+            (root / 'episode_0007.json').write_text(json.dumps({'task': 'pick object'}))
+            before = hashes(root)
+            output = Path(folder) / 'view'
+            build(root, output, 15)
+            self.assertEqual(hashes(root), before)
+            info = json.loads((output / 'meta/info.json').read_text())
+            self.assertTrue(info['preview_only'])
+            self.assertEqual(info['total_videos'], 4)
+            self.assertEqual(info['total_frames'], 13)
+            table = pq.read_table(output / 'data/chunk-000/episode_000000.parquet').to_pydict()
+            self.assertEqual(table['observation.state'][0], [1., 2., 3., 4., 5., 6.])
+            self.assertTrue(np.isnan(table['action'][0]).all())
+            self.assertEqual(table['action'][3], [1., 1., 1., 1., 1., 1.5])
+            self.assertAlmostEqual(table['timestamp'][-1], .8, places=6)
+            for file in (output / 'videos').rglob('*.mp4'):
+                with av.open(str(file)) as video:
+                    decoded = list(video.decode(video=0))
+                    self.assertEqual(len(decoded), 13)
+                    self.assertLessEqual(decoded[0].width, 960)
+                    if 'camera4_depth' in str(file):
+                        self.assertLess(np.mean(decoded[0].to_ndarray(format='bgr24')), 3)
+                        self.assertGreater(np.mean(decoded[-1].to_ndarray(format='bgr24')), 20)
+            source = json.loads((output / 'meta/rosbag_preview.json').read_text())
+            self.assertEqual(source['episodes'][0]['source_episode'], 'episode_0007')
+            self.assertEqual(source['episodes'][0]['source_start_ns'], EPOCH)
+
+    def test_sqlite_root_and_joint_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'bag'
+            fixture(root, 'sqlite3', images=False)
+            build(root, Path(folder) / 'view', 15)
+            info = json.loads((Path(folder) / 'view/meta/info.json').read_text())
+            self.assertEqual(info['total_episodes'], 1)
+            self.assertEqual(info['total_videos'], 0)
+            self.assertIn('observation.state', info['features'])
+
+    def test_raw_depth_float_big_endian_and_padding(self):
+        # Positive 1m/5m map identically for 16UC1 and 32FC1; invalid values are black.
+        values = np.array([[1., 5., float('nan')], [0., -1., float('inf')]], dtype='>f4')
+        padded = b''.join(row.tobytes() + b'\0' * 4 for row in values)
+        msg = Image(height=2, width=3, encoding='32FC1', is_bigendian=1, step=16, data=padded)
+        actual = raw_image(msg)
+        np.testing.assert_array_equal(actual, colorize_depth(values.astype('float32')))
+        self.assertFalse(actual[1].any())
+        self.assertFalse(actual[0, 2].any())
+
+    def test_no_action_when_commands_missing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'bag'
+            writer = rosbag2_py.SequentialWriter()
+            writer.open(rosbag2_py.StorageOptions(uri=str(root), storage_id='mcap'), rosbag2_py.ConverterOptions('cdr', 'cdr'))
+            writer.create_topic(rosbag2_py.TopicMetadata(name='/joint_states', type='sensor_msgs/msg/JointState', serialization_format='cdr'))
+            writer.write('/joint_states', serialize_message(JointState(name=['joint'], position=[1.])), EPOCH)
+            del writer
+            build(root, Path(folder) / 'view', 15)
+            info = json.loads((Path(folder) / 'view/meta/info.json').read_text())
+            self.assertNotIn('action', info['features'])
+            self.assertEqual(info['total_frames'], 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

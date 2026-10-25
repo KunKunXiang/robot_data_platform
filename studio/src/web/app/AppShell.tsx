@@ -315,7 +315,7 @@ export function AppShell() {
           controller.openFromUrl(null, 'push');
         }}
         homeLabel={hostPlatform ? t('navbar.goPlatform') : undefined}
-        onExport={hasData ? () => setExportDialogOpen(true) : undefined}
+        onExport={hasData && !info?.preview_only ? () => setExportDialogOpen(true) : undefined}
         history={history}
         datasetName={info ? datasetName : undefined}
         sidebarVisible={shouldShowSidebar}
@@ -325,6 +325,12 @@ export function AppShell() {
         validationReport={lastValidationReport ?? null}
         onOpenHealth={lastValidationReport ? () => setHealthDialogOpen(true) : undefined}
       />
+
+      {info?.source_format === 'rosbag2' && (
+        <div className="px-4 py-2 text-sm border-b bg-muted text-muted-foreground" role="status">
+          ROS 2 bag 预览 · 深度显示范围 0–5 米，无效深度为黑色。原始精度保留在 bag 中。
+        </div>
+      )}
 
       <ViewerLayout
         className="flex-1 min-h-0"

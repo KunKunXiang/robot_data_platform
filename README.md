@@ -173,8 +173,8 @@ Follower 串口由机器人主机上的 ROS2 hardware plugin 打开。控制来�
 
 | LeRobot 字段 | ROS topic | 对齐方式 |
 | --- | --- | --- |
-| `observation.images.camera1` | `/camera1/image_raw` | 与固定时间网格最近的图像 |
-| `observation.images.camera2` | `/camera2/image_raw` | 与固定时间网格最近的图像 |
+| `observation.images.camera1` | `/camera1/image_h264`（优先）或 `/camera1/image_raw` | 与固定时间网格最近的图像 |
+| `observation.images.camera2` | `/camera2/image_h264`（优先）或 `/camera2/image_raw` | 与固定时间网格最近的图像 |
 | `observation.state` | `/joint_states` | 重排为关节 `1..6` 后的最近实际反馈 |
 | `action` | 两个 position controller command topic | 不晚于该网格时刻的最新目标位置 |
 

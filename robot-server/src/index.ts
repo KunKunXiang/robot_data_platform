@@ -94,12 +94,17 @@ const configuredBagTopics = (process.env.BAG_RECORD_TOPICS || [
 ].join(",")).split(",").map((topic) => topic.trim()).filter(Boolean);
 const BAG_CAMERA_TOPICS = new Set([
   "/camera1/image_raw", "/camera2/image_raw", "/camera3/image_raw", "/camera4/image_raw",
-  "/camera1/image_raw/compressed", "/camera2/image_raw/compressed",
+  "/camera1/preview/compressed", "/camera2/preview/compressed",
   "/camera3/image_raw/compressed", "/camera4/image_raw/compressed",
+  "/camera1/image_h264", "/camera2/image_h264",
+  "/camera1/preview/compressed", "/camera2/preview/compressed",
 ]);
+// 录制默认走 4K H264：raw 720p 双路 165 MB/s 会掉到 23~25 Hz，H264 8 MB/s 实测满 30 Hz。
+const BAG_CAMERA_RECORD_TOPICS = (process.env.BAG_CAMERA_RECORD_TOPICS
+  || "/camera1/image_h264,/camera2/image_h264").split(",").map((topic) => topic.trim()).filter(Boolean);
 const BAG_RECORD_TOPICS = [...new Set([
   ...configuredBagTopics.filter((topic) => !BAG_CAMERA_TOPICS.has(topic)),
-  "/camera1/image_raw", "/camera2/image_raw",
+  ...BAG_CAMERA_RECORD_TOPICS,
 ])];
 const TRAINING_ROOT = path.join(DATASET_ROOT, ".lerobot-web", "training");
 const RUNTIME_LOG_ROOT = path.join(DATASET_ROOT, ".lerobot-web", "logs");
@@ -617,7 +622,7 @@ function startCamera(index: number): void {
   if (USE_ROS_CAMERA) {
     if (cameraBridge) cameraBridge.stop();
     cameraBridge = null;
-    cameraMetrics = { source: "ros", topic: "/camera1/image_raw/compressed" };
+    cameraMetrics = { source: "ros", topic: "/camera1/preview/compressed" };
     console.log(`[Camera] 网页流已绑定 ROS 话题 /camera1/image_raw/compressed`);
     return;
   }
@@ -673,11 +678,11 @@ function handleRosCameraFrame(msg: BridgeMessage): boolean {
   if (camera === 1) {
     cameraLastFrameAt = now; cameraCaptureAt = captureMs;
     cameraError = null; latestCameraFrame = jpeg; cameraLocalFrameAt = now;
-    cameraMetrics = { ...cameraMetrics, source: "ros", topic: "/camera1/image_raw/compressed" };
+    cameraMetrics = { ...cameraMetrics, source: "ros", topic: "/camera1/preview/compressed" };
   } else if (camera === 2) {
     camera2LastFrameAt = now; camera2CaptureAt = captureMs;
     camera2Error = null; latestCamera2Frame = jpeg; camera2LocalFrameAt = now;
-    camera2Metrics = { ...camera2Metrics, source: "ros", topic: "/camera2/image_raw/compressed" };
+    camera2Metrics = { ...camera2Metrics, source: "ros", topic: "/camera2/preview/compressed" };
   }
   streamManager.updateFrame(camera === 1 ? "camera" : `camera${camera}`, jpeg);
   broadcastBinaryFrame(camera, ts, jpeg);
@@ -695,7 +700,7 @@ function startCamera2(index: number): void {
   if (USE_ROS_CAMERA) {
     if (cameraBridge2) cameraBridge2.stop();
     cameraBridge2 = null;
-    camera2Metrics = { source: "ros", topic: "/camera2/image_raw/compressed" };
+    camera2Metrics = { source: "ros", topic: "/camera2/preview/compressed" };
     console.log(`[Camera2] 网页流已绑定 ROS 话题 /camera2/image_raw/compressed`);
     return;
   }
@@ -732,8 +737,8 @@ if (ENABLE_CAMERA) {
     if (USE_ROS_CAMERA) {
       activeCameraIndex = selectedCameraIndices[0] ?? -1;
       activeCameraIndex2 = selectedCameraIndices[1] ?? -1;
-      if (activeCameraIndex >= 0) cameraMetrics = { source: "ros", topic: "/camera1/image_raw/compressed" };
-      if (activeCameraIndex2 >= 0) camera2Metrics = { source: "ros", topic: "/camera2/image_raw/compressed" };
+      if (activeCameraIndex >= 0) cameraMetrics = { source: "ros", topic: "/camera1/preview/compressed" };
+      if (activeCameraIndex2 >= 0) camera2Metrics = { source: "ros", topic: "/camera2/preview/compressed" };
       console.log("[Camera] 使用 ROS image_raw/compressed 话题，网页不直接打开 V4L2 设备");
     } else {
       startCamera(selectedCameraIndices[0]);
@@ -3708,9 +3713,9 @@ app.get("/api/cameras", (req, res) => {
       source: USE_ROS_CAMERA ? "ros" : "usb",
       switchable: !USE_ROS_CAMERA,
       capture: USE_ROS_CAMERA ? {
-        topics: ["/camera1/image_raw/compressed", "/camera2/image_raw/compressed"],
-        previewTopics: ["/camera1/image_raw/compressed", "/camera2/image_raw/compressed"],
-        recordingTopics: ["/camera1/image_raw", "/camera2/image_raw"],
+        topics: ["/camera1/preview/compressed", "/camera2/preview/compressed"],
+        previewTopics: ["/camera1/preview/compressed", "/camera2/preview/compressed"],
+        recordingTopics: BAG_CAMERA_RECORD_TOPICS,
       } : null,
       stream: { width: CAMERA_WIDTH, height: CAMERA_HEIGHT, fps: CAMERA_FPS, codec: "MJPG" },
     });

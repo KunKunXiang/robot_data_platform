@@ -58,8 +58,8 @@ ros2 control list_controllers
 | 手动位置控制 | `<型号控制器>/commands` | 只接收经过限位检查的目标 |
 | 控制器启停 | `controller_manager` | 可安全切换到 inactive |
 | 释放力 | 型号专属 ROS 2 service/action 或驱动接口 | 可重复调用，失败可诊断 |
-| 相机预览 | `/cameraN/image_raw/compressed` | 最新帧优先、QoS 深度 1 |
-| 高画质录制 | `/cameraN/image_raw` | 与预览分开，不使用 compressed 代替 raw |
+| 相机预览 | `/cameraN/preview/compressed` | 640×360、最新帧优先、QoS 深度 1 |
+| 高画质录制 | `/cameraN/image_h264` | 4K H264，约 8 MB/s，实测满 30 Hz；raw 720p 双路会掉帧 |
 
 ## 3. 编写网页桥接适配器
 

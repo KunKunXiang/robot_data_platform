@@ -22,7 +22,7 @@ import cv2
 import numpy as np
 import rosbag2_py
 from rclpy.serialization import deserialize_message
-from sensor_msgs.msg import Image, JointState
+from sensor_msgs.msg import CompressedImage, Image, JointState
 from std_msgs.msg import Float64MultiArray
 
 # Keep the converter self-contained while reusing the repository's LeRobot API
@@ -34,6 +34,8 @@ from lerobot_dataset_compat import create_dataset, finalize_dataset
 JOINT_NAMES = ["1", "2", "3", "4", "5", "6"]
 CAMERA1_TOPIC = "/camera1/image_raw"
 CAMERA2_TOPIC = "/camera2/image_raw"
+# 4K H264 录制：raw 720p 双路 165 MB/s 会掉帧，H264 双路约 8 MB/s 满 30 Hz。
+H264_CAMERA_TOPICS = ("/camera1/image_h264", "/camera2/image_h264")
 STATE_TOPIC = "/joint_states"
 ARM_COMMAND_TOPIC = "/arm_position_controller/commands"
 GRIPPER_COMMAND_TOPIC = "/gripper_position_controller/commands"
@@ -73,36 +75,148 @@ def fixed_joint_state(message: JointState) -> np.ndarray | None:
     return np.asarray([values[name] for name in JOINT_NAMES], dtype=np.float32)
 
 
-def read_episode(path: Path) -> dict[str, list[Timed]]:
+def h264_nal_type(payload: bytes) -> int:
+    """返回 payload 里第一个 NAL 的类型；找不到起始码时返回 -1。"""
+    for marker, offset in ((b"\x00\x00\x00\x01", 4), (b"\x00\x00\x01", 3)):
+        start = payload.find(marker)
+        if start >= 0 and start + offset < len(payload):
+            return payload[start + offset] & 0x1F
+    return -1
+
+
+class H264Frames:
+    """H264 相机流：用 PyAV 顺序解码，按帧号取图。
+
+    bag 里的帧是 AU 对齐、已插入 SPS/PPS 的 Annex-B 流，且编码器关闭了 B 帧，
+    所以解码顺序与消息顺序一一对应，帧号可以直接映射到 header.stamp。
+    """
+
+    def __init__(self, timestamps: list[int], payloads: list[bytes]):
+        if not payloads:
+            raise ValueError("h264 相机没有收到任何帧")
+        try:
+            import av
+        except ImportError as error:  # pragma: no cover
+            raise ValueError(f"缺少 PyAV，无法解码 h264: {error}") from error
+        import io
+
+        # 录制起点可能落在 GOP 中间：第一个 SPS/IDR 之前的 P 帧没有参考帧，
+        # 解不出来。丢掉这段残帧，并把时间戳一起裁掉，保证帧号与 stamp 仍然对齐。
+        start = 0
+        for index, payload in enumerate(payloads):
+            if h264_nal_type(payload) in (5, 7):
+                start = index
+                break
+        if start > 0:
+            timestamps = timestamps[start:]
+            payloads = payloads[start:]
+
+        self.timestamps = timestamps
+        stream = b"".join(payloads)
+        # 先完整解一次确认帧数与消息数一致，避免帧号与时间戳错位。
+        count = 0
+        with av.open(io.BytesIO(stream), format="h264") as probe:
+            for _ in probe.decode(video=0):
+                count += 1
+        if count != len(timestamps):
+            raise ValueError(
+                f"h264 解出 {count} 帧，但可用消息有 {len(timestamps)} 条；"
+                "录制阶段丢帧，无法按帧号对齐时间戳")
+        self.container = av.open(io.BytesIO(stream), format="h264")
+        self.decoder = self.container.decode(video=0)
+        self.cursor = -1
+        self.cache: dict[int, np.ndarray] = {}
+
+    def nearest_index(self, timestamp: int, max_delta_ns: int):
+        index = bisect.bisect_left(self.timestamps, timestamp)
+        candidates = [i for i in (index - 1, index) if 0 <= i < len(self.timestamps)]
+        if not candidates:
+            return None
+        best = min(candidates, key=lambda i: abs(self.timestamps[i] - timestamp))
+        return best if abs(self.timestamps[best] - timestamp) <= max_delta_ns else None
+
+    def frame(self, index: int) -> np.ndarray:
+        while self.cursor < index:
+            picture = next(self.decoder, None)
+            if picture is None:
+                raise ValueError(f"h264 解码提前结束，缺少第 {self.cursor + 1} 帧")
+            self.cursor += 1
+            self.cache[self.cursor] = picture.to_ndarray(format="bgr24")
+            for stale in [key for key in self.cache if key < self.cursor - 3]:
+                del self.cache[stale]
+        if index not in self.cache:
+            raise ValueError(f"第 {index} 帧已超出解码缓存窗口")
+        return self.cache[index]
+
+    def close(self) -> None:
+        self.container.close()
+
+
+def build_video_frames(timestamps: list[int], payloads: list[bytes]) -> "H264Frames":
+    return H264Frames(timestamps, payloads)
+
+
+def detect_camera_source(topic_types: dict[str, str], requested: str) -> str:
+    if requested != "auto":
+        return requested
+    has_h264 = all(topic_types.get(topic) == "sensor_msgs/msg/CompressedImage" for topic in H264_CAMERA_TOPICS)
+    has_raw = all(topic_types.get(topic) == "sensor_msgs/msg/Image" for topic in (CAMERA1_TOPIC, CAMERA2_TOPIC))
+    if has_h264:
+        return "h264"
+    if has_raw:
+        return "raw"
+    raise ValueError("bag 里既没有 H264 也没有 raw 相机话题")
+
+
+def read_episode(path: Path, camera_source: str = "auto"
+                 ) -> tuple[dict[str, Any], dict[str, "H264Frames"]]:
     reader = rosbag2_py.SequentialReader()
     reader.open(rosbag2_py.StorageOptions(uri=str(path), storage_id="mcap"), rosbag2_py.ConverterOptions("cdr", "cdr"))
     topic_types = {item.name: item.type for item in reader.get_all_topics_and_types()}
+    camera_source = detect_camera_source(topic_types, camera_source)
+    cameras = H264_CAMERA_TOPICS if camera_source == "h264" else (CAMERA1_TOPIC, CAMERA2_TOPIC)
+    expected_camera_type = "sensor_msgs/msg/CompressedImage" if camera_source == "h264" else "sensor_msgs/msg/Image"
+
     required = {
-        CAMERA1_TOPIC: "sensor_msgs/msg/Image", CAMERA2_TOPIC: "sensor_msgs/msg/Image",
+        cameras[0]: expected_camera_type, cameras[1]: expected_camera_type,
         STATE_TOPIC: "sensor_msgs/msg/JointState", ARM_COMMAND_TOPIC: "std_msgs/msg/Float64MultiArray",
         GRIPPER_COMMAND_TOPIC: "std_msgs/msg/Float64MultiArray",
     }
     missing = [topic for topic, expected in required.items() if topic_types.get(topic) != expected]
     if missing:
         raise ValueError(f"missing or incompatible topics: {', '.join(missing)}")
-    data = {topic: [] for topic in required}
+
+    data: dict[str, Any] = {"camera1": [], "camera2": [], "state": [], "arm_command": [], "gripper_command": []}
+    h264_payloads: dict[str, list[bytes]] = {cameras[0]: [], cameras[1]: []}
     while reader.has_next():
         topic, raw, timestamp = reader.read_next()
-        if topic == CAMERA1_TOPIC or topic == CAMERA2_TOPIC:
-            data[topic].append(Timed(timestamp, image_from_message(deserialize_message(raw, Image))))
+        if topic == cameras[0] or topic == cameras[1]:
+            key = "camera1" if topic == cameras[0] else "camera2"
+            if camera_source == "h264":
+                data[key].append(timestamp)
+                h264_payloads[topic].append(bytes(deserialize_message(raw, CompressedImage).data))
+            else:
+                data[key].append(Timed(timestamp, image_from_message(deserialize_message(raw, Image))))
         elif topic == STATE_TOPIC:
             value = fixed_joint_state(deserialize_message(raw, JointState))
             if value is not None:
-                data[topic].append(Timed(timestamp, value))
+                data["state"].append(Timed(timestamp, value))
         elif topic == ARM_COMMAND_TOPIC:
             value = list(deserialize_message(raw, Float64MultiArray).data)
             if len(value) == 5:
-                data[topic].append(Timed(timestamp, value))
+                data["arm_command"].append(Timed(timestamp, value))
         elif topic == GRIPPER_COMMAND_TOPIC:
             value = list(deserialize_message(raw, Float64MultiArray).data)
             if len(value) == 1:
-                data[topic].append(Timed(timestamp, value[0]))
-    return data
+                data["gripper_command"].append(Timed(timestamp, value[0]))
+
+    videos: dict[str, "H264Frames"] = {}
+    if camera_source == "h264":
+        for key, topic in (("camera1", cameras[0]), ("camera2", cameras[1])):
+            videos[key] = build_video_frames(data[key], h264_payloads[topic])
+        data["camera1"] = []
+        data["camera2"] = []
+    return data, videos
 
 
 def nearest(samples: list[Timed], timestamp: int, max_delta_ns: int) -> Timed | None:
@@ -122,6 +236,23 @@ def previous(samples: list[Timed], timestamp: int, max_age_ns: int) -> Timed | N
         return None
     result = samples[index]
     return result if timestamp - result.timestamp <= max_age_ns else None
+
+
+def camera_sample(images, video, timestamp: int, max_delta_ns: int, size):
+    """raw 用内存里的 Timed 列表，h264 用解码后的视频按帧号取图。"""
+    if video is not None:
+        index = video.nearest_index(timestamp, max_delta_ns)
+        if index is None:
+            return None
+        image, stamp = video.frame(index), video.timestamps[index]
+    else:
+        sample = nearest(images, timestamp, max_delta_ns)
+        if sample is None:
+            return None
+        image, stamp = sample.value, sample.timestamp
+    if size is not None:
+        image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+    return Timed(stamp, image)
 
 
 def task_for_episode(path: Path, fallback: str) -> str:
@@ -161,6 +292,12 @@ def main() -> None:
     parser.add_argument("--max-stereo-skew-ms", type=float, default=20.0,
                         help="max timestamp difference between the paired left/right frames")
     parser.add_argument("--max-command-age-ms", type=float, default=40.0)
+    parser.add_argument("--camera-source", choices=("auto", "raw", "h264"), default="auto",
+                        help="相机输入类型：auto 优先用 H264，其次 raw")
+    parser.add_argument("--image-width", type=int, default=1280,
+                        help="输出图像宽度，0 表示保持录制分辨率（4K 会很吃内存）")
+    parser.add_argument("--image-height", type=int, default=720,
+                        help="输出图像高度，0 表示保持录制分辨率")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if args.fps < 1 or args.fps > 30:
@@ -181,23 +318,30 @@ def main() -> None:
     command_limit = int(args.max_command_age_ms * 1_000_000)
     stereo_limit = int(args.max_stereo_skew_ms * 1_000_000)
     period = round(1_000_000_000 / args.fps)
+    image_size = (args.image_width, args.image_height) if args.image_width > 0 and args.image_height > 0 else None
     dataset = None
     reports = []
     try:
         for episode_path in episode_paths:
-            streams = read_episode(episode_path)
-            start = max(items[0].timestamp for items in streams.values() if items)
-            end = min(items[-1].timestamp for items in streams.values() if items)
+            streams, videos = read_episode(episode_path, args.camera_source)
+            spans = [items[0].timestamp for items in streams.values() if items]
+            tails = [items[-1].timestamp for items in streams.values() if items]
+            spans += [stamps[0] for stamps in (v.timestamps for v in videos.values()) if stamps]
+            tails += [stamps[-1] for stamps in (v.timestamps for v in videos.values()) if stamps]
+            start, end = max(spans), min(tails)
             if end <= start:
                 raise ValueError(f"{episode_path.name}: streams have no overlapping interval")
             skipped = {"camera1": 0, "camera2": 0, "state": 0, "arm_command": 0, "gripper_command": 0, "stereo_pair": 0}
             frames = []
             for timestamp in range(start, end + 1, period):
-                camera1 = nearest(streams[CAMERA1_TOPIC], timestamp, image_limit)
-                camera2 = nearest(streams[CAMERA2_TOPIC], timestamp, image_limit)
-                state = nearest(streams[STATE_TOPIC], timestamp, state_limit)
-                arm = previous(streams[ARM_COMMAND_TOPIC], timestamp, command_limit)
-                gripper = previous(streams[GRIPPER_COMMAND_TOPIC], timestamp, command_limit)
+                camera1 = camera_sample(streams["camera1"], videos.get("camera1"), timestamp, image_limit, image_size)
+                # 第二目以第一目实际取到的帧为锚点，避免两路各自对采样网格取最近邻时
+                # 因为固定的相位差落到相邻帧，凭空产生 33 ms 的左右错位。
+                anchor = camera1.timestamp if camera1 is not None else timestamp
+                camera2 = camera_sample(streams["camera2"], videos.get("camera2"), anchor, image_limit, image_size)
+                state = nearest(streams["state"], timestamp, state_limit)
+                arm = previous(streams["arm_command"], timestamp, command_limit)
+                gripper = previous(streams["gripper_command"], timestamp, command_limit)
                 # 左右目是两条独立 pipeline，没有硬件同步：各自 nearest 到的帧
                 # 可能差半帧以上，训练时会把不同时刻的画面当成一对。这里直接丢弃。
                 if (camera1 is not None and camera2 is not None
@@ -212,6 +356,8 @@ def main() -> None:
                     continue
                 action = np.asarray([*arm.value, gripper.value], dtype=np.float32)
                 frames.append((camera1.value, camera2.value, state.value, action))
+            for video in videos.values():
+                video.close()
             report = {"episode": episode_path.name, "duration_s": round((end - start) / 1e9, 3), "frames": len(frames), "skipped": skipped}
             reports.append(report)
             if not frames:

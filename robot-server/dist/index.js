@@ -4122,6 +4122,13 @@ app.post("/api/start", async (req, res) => {
                 latestObservationAt = Date.now();
                 broadcastControl(msg);
                 break;
+            case "control_timeout":
+                // bridge 超时后已卸载位置控制器（扭矩断开），这里同步结束控制会话，
+                // 让前端回到停止态，而不是继续显示"控制中"。
+                console.warn("[Server] 控制指令超时，结束本次控制会话");
+                broadcastControl({ type: "control_timeout", timeout_s: msg.timeout_s });
+                stopTeleop();
+                break;
             case "capture_sample":
                 break;
             default:

@@ -146,7 +146,10 @@ export class PlaybackEngine {
     const elapsed = timestamp - this.lastTickTime;
 
     if (elapsed >= effectiveInterval) {
-      let newIndex = this.callbacks.getFrameIndex() + 1;
+      // Consume all elapsed frame intervals; resetting the clock on every
+      // callback loses fractional intervals and makes native video outrun it.
+      const steps = Math.max(1, Math.floor(elapsed / effectiveInterval));
+      let newIndex = this.callbacks.getFrameIndex() + steps;
 
       const range = this.callbacks.getPreviewRange?.();
       if (range && newIndex > range.endFrame) {
@@ -182,7 +185,7 @@ export class PlaybackEngine {
         this.callbacks.notifyFrame(newIndex);
       }
 
-      this.lastTickTime = timestamp;
+      this.lastTickTime += steps * effectiveInterval;
     }
 
     this.scheduleNextTick(timestamp, effectiveInterval);

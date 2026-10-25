@@ -37,6 +37,43 @@ function callbacks(overrides: Partial<PlaybackEngineCallbacks> = {}): PlaybackEn
 }
 
 describe('PlaybackEngine', () => {
+  it('keeps 30 FPS wall-clock time when animation callbacks arrive every 40 ms', () => {
+    const timeout = vi.spyOn(window, 'setTimeout').mockReturnValue(1);
+    let frame = 0;
+    const engine = new PlaybackEngine(callbacks({
+      getFrameCount: () => 1000,
+      getFrameIndex: () => frame,
+      setFrameIndexSilent: (index) => { frame = index; },
+    }));
+    engine.start();
+    (engine as any).tick(1000);
+    for (let timestamp = 1040; timestamp <= 11000; timestamp += 40) {
+      (engine as any).tick(timestamp);
+    }
+    expect(frame).toBeGreaterThanOrEqual(299);
+    expect(frame).toBeLessThanOrEqual(300);
+    engine.dispose();
+    timeout.mockRestore();
+  });
+
+  it('catches up after a delayed callback instead of losing elapsed playback time', () => {
+    const timeout = vi.spyOn(window, 'setTimeout').mockReturnValue(1);
+    let frame = 0;
+    const engine = new PlaybackEngine(callbacks({
+      getFrameCount: () => 1000,
+      getFrameIndex: () => frame,
+      setFrameIndexSilent: (index) => { frame = index; },
+    }));
+    engine.start();
+    (engine as any).tick(1000);
+    (engine as any).tick(1200);
+    expect(frame).toBe(6);
+    (engine as any).tick(1301);
+    expect(frame).toBe(9);
+    engine.dispose();
+    timeout.mockRestore();
+  });
+
   it('previews exactly the retained frames without advancing or opening annotation', () => {
     let frame = 0;
     const state = callbacks({

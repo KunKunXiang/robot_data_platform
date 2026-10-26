@@ -79,6 +79,7 @@
               <span class="review-state" :class="item.review.status">{{ statusText(item.review.status) }}</span>
               <span v-if="item.review.tags.length" class="episode-tags">{{ item.review.tags.slice(0, 3).join(" · ") }}</span>
               <span v-if="item.quality.flags.length" class="quality-state issue">{{ item.quality.flags.length }} 项问题</span>
+              <span v-else-if="item.quality.checked === false" class="quality-state">待预览检查</span>
               <span v-else class="quality-state">质量 {{ item.quality.score }}</span>
             </button>
           </div>
@@ -105,7 +106,8 @@
           <div class="quality-panel" :class="{ warning: selectedEpisode.quality.flags.length }">
             <div><small>自动检查</small><strong>{{ selectedEpisode.quality.score }} / 100</strong></div>
             <span>{{ selectedEpisode.quality.cameraCoverage }} / {{ selectedEpisode.quality.expectedCameras }} 路视频</span>
-            <p v-if="!selectedEpisode.quality.flags.length">帧数与视频通道检查通过</p>
+            <p v-if="selectedEpisode.quality.checked === false">尚未完成预览检查，请打开 Studio 生成预览后刷新。</p>
+            <p v-else-if="!selectedEpisode.quality.flags.length">{{ selectedEpisode.quality.checked ? "预览生成检查通过" : "帧数与视频通道检查通过" }}</p>
             <ul v-else><li v-for="flag in selectedEpisode.quality.flags" :key="flag.code">{{ flag.label }}</li></ul>
           </div>
           <div class="videos" :class="{ single: videoEntries.length < 2 }">
@@ -208,7 +210,7 @@ import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 type ReviewStatus = "unreviewed" | "approved" | "rejected";
 interface Review { status: ReviewStatus; tags: string[]; notes: string; assignee?: string; reviewer?: string; qualityFlags?: string[]; createdAt?: string; updatedAt?: string }
 interface QualityFlag { code: string; level: "warning" | "error"; label: string }
-interface Quality { score: number; flags: QualityFlag[]; cameraCoverage: number; expectedCameras: number }
+interface Quality { checked?: boolean; score: number; flags: QualityFlag[]; cameraCoverage: number; expectedCameras: number }
 interface DatasetSummary { name: string; robotType: string | null; fps: number; totalEpisodes: number; totalFrames: number; storageBytes?: number; cameras: string[]; modifiedAt: string; reviews: Record<ReviewStatus, number> }
 interface Episode { episode: number; frames: number; duration: number; tasks: string[]; videos: Record<string, string>; quality: Quality; review: Review }
 interface TrainingCollection { id: string; name: string; createdAt: string; episodes: Array<{ episode: number; tags: string[]; reviewUpdatedAt: string }> }
@@ -307,7 +309,7 @@ const filteredEpisodes = computed(() => {
   return episodes.value.filter((item) => {
     if (filter.value !== "all" && item.review.status !== filter.value) return false;
     if (qualityFilter.value === "issues" && item.quality.flags.length === 0) return false;
-    if (qualityFilter.value === "clean" && item.quality.flags.length > 0) return false;
+    if (qualityFilter.value === "clean" && (item.quality.flags.length > 0 || item.quality.checked === false)) return false;
     return !needle || `#${item.episode} ${item.episode} ${item.tasks.join(" ")} ${item.review.tags.join(" ")}`.toLocaleLowerCase().includes(needle);
   }).sort((a, b) => sort.value === "episode-desc" ? b.episode - a.episode : sort.value === "quality-asc" ? a.quality.score - b.quality.score || a.episode - b.episode : sort.value === "updated-desc" ? (b.review.updatedAt || "").localeCompare(a.review.updatedAt || "") : a.episode - b.episode);
 });

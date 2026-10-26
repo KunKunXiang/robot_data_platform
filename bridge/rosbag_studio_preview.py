@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import bisect
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import json
 import math
@@ -405,11 +406,10 @@ def build_episode(directory, root, output, fps, index, progress, hints, offset, 
                     values = sample(numeric[topic], grid, True)
                     columns[key] = pa.array(values, pa.list_(pa.float32(), len(values[0])))
                     specs[key] = {'dtype': 'float32', 'shape': [len(values[0])], 'names': None}
-        for camera, (topic, kind) in cameras.items():
+        def camera_preview(camera, topic, kind):
             emit(f'{directory.name}: 生成 {camera} 预览', episode=progress[0], total=progress[1])
             key = f'observation.images.{camera}'
             relative = f'videos/chunk-{index // 1000:03d}/{key}/episode_{index:06d}.mp4'
-            written.append(output / relative)
             video_warnings = []
             if topic.endswith('/image_h264'):
                 shape, video_info = remux_h264(directory, topic, output / relative, origin,
@@ -418,9 +418,23 @@ def build_episode(directory, root, output, fps, index, progress, hints, offset, 
                 shape = encode_preview(directory, topic, kind, output / relative, grid, fps,
                                        hints.get(key, {}).get('shape'))
                 video_info = {'video.fps': fps, 'video.codec': 'h264', 'video.pix_fmt': 'yuv420p', 'video.is_depth_map': False}
-            warnings.extend(f'{camera}: {warning}' for warning in video_warnings)
-            specs[key] = {'dtype': 'video', 'shape': shape, 'names': ['height', 'width', 'channel'],
-                          'info': video_info}
+            return key, {'dtype': 'video', 'shape': shape, 'names': ['height', 'width', 'channel'],
+                         'info': video_info}, [f'{camera}: {warning}' for warning in video_warnings]
+
+        # Separate readers/containers per camera; bounded concurrency keeps USB
+        # JPEG decoding off the serial path without accumulating image batches.
+        workers = max(1, min(4, int(os.environ.get('ROSBAG_PREVIEW_WORKERS', '2'))))
+        for camera in cameras:
+            written.append(output / f'videos/chunk-{index // 1000:03d}/observation.images.{camera}/episode_{index:06d}.mp4')
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            jobs = [executor.submit(camera_preview, camera, topic, kind)
+                    for camera, (topic, kind) in cameras.items()]
+            # Collect in source order, making metadata and warnings deterministic.
+            # The context waits for all writers before failure cleanup below.
+            for job in jobs:
+                key, spec, camera_warnings = job.result()
+                warnings.extend(camera_warnings)
+                specs[key] = spec
         for key, spec in specs.items():
             if key in hints and spec != hints[key]:
                 raise ValueError(f'{key} 的结构与其他 Episode 不一致')
@@ -541,6 +555,7 @@ def reuse_episode(directory, root, output, index, hints, offset, tasks, candidat
 
 def build(root, output, fps):
     paths = episodes(root)
+    source_signatures = {p.relative_to(root).as_posix(): episode_source_files(root, p) for p in paths}
     output.mkdir(parents=True, exist_ok=False)
     meta = output / 'meta'
     meta.mkdir()
@@ -576,6 +591,16 @@ def build(root, output, fps):
             issues.append({'source_episode': episode['provenance']['source_episode'],
                            'episode_index': episode['row']['episode_index'], 'level': 'warning',
                            'reason': '；'.join(episode['warnings'])})
+    # Keep diagnostics even when every episode fails and the temporary preview
+    # directory is removed by the server. This never changes human review status.
+    checks = root / '.lerobot-web/preview-checks.json'
+    checks.parent.mkdir(parents=True, exist_ok=True)
+    temporary = checks.with_name(f'preview-checks.{os.getpid()}.tmp')
+    temporary.write_text(json.dumps({'version': 1, 'episodes': {
+        name: {'source_files': signature, 'issues': [issue for issue in issues
+               if issue['source_episode'] == name]} for name, signature in source_signatures.items()
+    }}, ensure_ascii=False, indent=2))
+    temporary.replace(checks)
     if not episode_rows:
         raise ValueError('所有 Episode 都无法生成预览：' + '；'.join(
             f"{issue['source_episode']}: {issue['reason']}" for issue in issues))

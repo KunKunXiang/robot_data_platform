@@ -59,10 +59,54 @@ def fixture(directory, storage='mcap', images=True):
 
 
 def hashes(root):
-    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob('*') if p.is_file()}
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob('*') if p.is_file() and '.lerobot-web' not in p.relative_to(root).parts}
 
 
 class PreviewTests(unittest.TestCase):
+    def test_parallel_preview_preserves_frames_and_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'dataset'
+            root.mkdir()
+            directory = root / 'episode_0000'
+            fixture(directory)
+            results = []
+            for workers in ('1', '2'):
+                output = Path(tmp) / workers
+                with mock.patch.dict('os.environ', {'ROSBAG_PREVIEW_WORKERS': workers}):
+                    result = preview_module.build_episode(directory, root, output, 30, 0, (1, 1), {}, 0, [])
+                signatures = {}
+                for video in output.rglob('*.mp4'):
+                    with av.open(str(video)) as container:
+                        signatures[video.relative_to(output).as_posix()] = [
+                            (float(frame.pts * frame.time_base), hashlib.sha256(frame.to_ndarray(format='rgb24').tobytes()).hexdigest())
+                            for frame in container.decode(video=0)]
+                results.append((result, signatures))
+            self.assertEqual(results[0], results[1])
+
+    def test_preview_diagnostics_feed_catalog_and_expire_on_source_changes(self):
+        from dataset_catalog import dataset_detail, dataset_quality
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'dataset'
+            root.mkdir()
+            directory = root / 'episode_0007'
+            fixture(directory)
+            self.assertFalse(dataset_detail(root)['episodes'][0]['quality']['checked'])
+            with mock.patch.object(preview_module, 'build_episode', side_effect=ValueError('camera2: 无法解码')):
+                with self.assertRaisesRegex(ValueError, '所有 Episode'):
+                    build(root, Path(tmp) / 'failed', 30)
+            detail = dataset_detail(root)['episodes'][0]
+            self.assertEqual(detail['episode'], 7)
+            self.assertEqual(detail['quality']['flags'][0]['level'], 'error')
+            self.assertIn('camera2', detail['quality']['flags'][0]['label'])
+            self.assertEqual(dataset_quality(root)['summary']['errors'], 1)
+            (root / 'episode_0007.json').write_text('{"task":"changed"}')
+            self.assertFalse(dataset_detail(root)['episodes'][0]['quality']['checked'])
+            build(root, Path(tmp) / 'ready', 30)
+            quality = dataset_detail(root)['episodes'][0]['quality']
+            self.assertTrue(quality['checked'])
+            self.assertEqual(quality['flags'], [])
+            self.assertTrue(dataset_quality(root)['summary']['passed'])
+
     def test_episode_cache_reuses_videos_and_rebases_inserted_episode(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / 'dataset'; root.mkdir()

@@ -232,13 +232,37 @@ def trajectory_quality(frame: pd.DataFrame) -> dict:
     return {"samples": len(values), "maxJump": None, "medianJump": None, "flags": flags}
 
 
+def rosbag_preview_flags(root: Path, directory: Path, checks: dict) -> tuple[bool, list]:
+    name = directory.relative_to(root).as_posix()
+    entry = checks.get("episodes", {}).get(name, {})
+    files = [p for p in directory.iterdir() if p.is_file() and not p.is_symlink()
+             and (p.suffix in (".mcap", ".db3") or p.name == "metadata.yaml")]
+    sidecar = root / f"{directory.name}.json" if directory != root else root / "episode.json"
+    if sidecar.is_file():
+        files.append(sidecar)
+    signature = [[p.relative_to(root).as_posix(), p.stat().st_size, p.stat().st_mtime_ns]
+                 for p in sorted(files)]
+    if checks.get("version") != 1 or entry.get("source_files") != signature:
+        return False, []
+    flags = [{"code": f"rosbag_preview_{i}", "level": issue.get("level", "warning"),
+              "label": issue["reason"], "source": "rosbag_preview"}
+             for i, issue in enumerate(entry.get("issues", []))
+             if isinstance(issue, dict) and isinstance(issue.get("reason"), str)]
+    return True, flags
+
+
 def dataset_quality(dataset_root: Path) -> dict:
     if not (dataset_root / "meta" / "info.json").is_file():
         detail = dataset_detail(dataset_root)
         return {
             "dataset": detail["dataset"],
             "episodes": detail["episodes"],
-            "summary": {"episodes": len(detail["episodes"]), "errors": 0, "warnings": 0, "duplicateGroups": 0, "passed": True},
+            "summary": {"episodes": len(detail["episodes"]),
+                        "errors": sum(f.get("level") == "error" for row in detail["episodes"] for f in row["quality"]["flags"]),
+                        "warnings": sum(f.get("level") == "warning" for row in detail["episodes"] for f in row["quality"]["flags"]),
+                        "unchecked": sum(not row["quality"]["checked"] for row in detail["episodes"]),
+                        "duplicateGroups": 0,
+                        "passed": all(row["quality"]["checked"] and not any(f.get("level") == "error" for f in row["quality"]["flags"]) for row in detail["episodes"])},
         }
     info = read_json(dataset_root / "meta" / "info.json", {})
     detail = dataset_detail(dataset_root)
@@ -288,6 +312,7 @@ def dataset_quality(dataset_root: Path) -> dict:
 def dataset_detail(dataset_root: Path) -> dict:
     if not (dataset_root / "meta" / "info.json").is_file():
         rows = []
+        checks = read_json(dataset_root / ".lerobot-web/preview-checks.json", {})
         for directory in bag_episode_dirs(dataset_root):
             sidecar = read_json(dataset_root / f"{directory.name}.json", {})
             manifest = read_json(directory / "video_manifest.json", {})
@@ -305,13 +330,14 @@ def dataset_detail(dataset_root: Path) -> dict:
                 and (directory / str(details["file"])).is_file()
             }
             frames = max((int(details.get("frames", 0)) for details in manifest.values() if isinstance(details, dict)), default=0)
+            checked, flags = rosbag_preview_flags(dataset_root, directory, checks)
             rows.append({
                 "episode": episode,
                 "frames": frames,
                 "duration": duration,
                 "tasks": [sidecar["task"]] if isinstance(sidecar.get("task"), str) else [],
                 "videos": videos,
-                "quality": {"score": 100, "flags": [], "cameraCoverage": len(videos), "expectedCameras": len(videos)},
+                "quality": {"checked": checked, "score": max(0, 100 - sum(35 if f.get("level") == "error" else 15 for f in flags)), "flags": flags, "cameraCoverage": len(videos), "expectedCameras": len(videos)},
                 "review": {"status": "unreviewed", "tags": [], "notes": "", "assignee": "", "reviewer": "", "qualityFlags": []},
             })
         return {"dataset": dataset_summary(dataset_root), "episodes": rows}

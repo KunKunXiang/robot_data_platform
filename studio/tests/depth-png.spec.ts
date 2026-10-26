@@ -17,6 +17,20 @@ const expected = [0, 1, 255, 256, 1025, 65535, 500, 700, 1500, 100, 900, 3000];
 const bytes = (encoded: string) => Uint8Array.from(Buffer.from(encoded, 'base64'));
 
 describe('lossless uint16 PNG depth preview', () => {
+  it('shows nearby depth in warm colors and farther depth in cool colors', () => {
+    const pixels = Uint16Array.of(0, 400, 600, 850, 1200);
+    const preview = colorizeUint16Depth(pixels, 5, 1, [600, 850]);
+    const color = (i: number) => [...preview.rgba.slice(i * 4, i * 4 + 3)];
+    expect(color(0)).toEqual([0, 0, 0]);
+    const near = color(2);
+    const far = color(3);
+    expect(near[0]).toBeGreaterThan(near[2]);
+    expect(far[2]).toBeGreaterThan(far[0]);
+    expect(color(1)).toEqual(near);
+    expect(color(4)).toEqual(far);
+    expect([...pixels]).toEqual([0, 400, 600, 850, 1200]);
+  });
+
   it.each([0, 1, 2, 3, 4])(
     'preserves full uint16 values with PNG row filter %i and split IDAT chunks',
     (filter) => {

@@ -510,6 +510,9 @@
     },
     "image": {
       "title": "Image Panel",
+      "depthNear": "Near",
+      "depthFar": "Far",
+      "depthSmoothing": "Smooth preview",
       "placeholder": "Waiting for image file...",
       "debug": {
         "fps": "FPS",

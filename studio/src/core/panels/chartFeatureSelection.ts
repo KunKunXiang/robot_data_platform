@@ -1,7 +1,17 @@
 import type { LeRobotFeature, LeRobotInfo } from '../types/lerobot';
 
-import type { ChartSeriesKind } from './chartTypes';
+import type { ChartDimensionMeta, ChartSeriesKind } from './chartTypes';
 export type { ChartSeriesKind };
+
+/** Keep time channels available in the filter, but leave them unchecked initially. */
+export function getDefaultChartSeriesIds(dimensions: ChartDimensionMeta[]): string[] {
+  return dimensions
+    .filter((dim) => {
+      const tokens = `${dim.featureKey} ${dim.jointName}`.toLowerCase().split(/[._\s[\]]+/);
+      return !tokens.some((token) => token === 'time' || token === 'timestamp');
+    })
+    .map((dim) => dim.id);
+}
 
 function isChartFeatureKey(featureKey: string): boolean {
   return (

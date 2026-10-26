@@ -4,6 +4,7 @@ import { useLeRobotData, useLeRobotSelection } from '../../../contexts/LeRobotCo
 import { buildMediaDebugMetadata, isDepthMapFeature, getDepthPreviewRange } from '@/core';
 import { getFirstVisualFeatureName } from '@/core';
 import { MediaDebugOverlay } from '../Common/MediaDebugOverlay';
+import { PreviewColorSmoother } from '../../../../platform/utils/previewColorSmoother';
 
 interface ImagePanelProps {
   params?: {
@@ -35,6 +36,14 @@ export const ImagePanel: React.FC<ImagePanelProps> = ({ params }) => {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hasImage, setHasImage] = useState(false);
+  const [depthSmoothing, setDepthSmoothing] = useState(true);
+  const hasTemporalDepth = Boolean(info?.features?.[featureKey]?.info?.temporal_filter);
+  const smootherRef = useRef(new PreviewColorSmoother());
+  const lastRequestedFrameRef = useRef(0);
+  useEffect(() => {
+    // A temporally processed dataset should show its stored values by default.
+    setDepthSmoothing(!hasTemporalDepth);
+  }, [hasTemporalDepth, featureKey]);
   const [imageDimensions, setImageDimensions] = useState<{ width: number; height: number } | null>(
     null,
   );
@@ -63,11 +72,12 @@ export const ImagePanel: React.FC<ImagePanelProps> = ({ params }) => {
 
   // ─── canvas 绘制 ───
   const drawBitmap = useCallback(
-    (bitmap: ImageBitmap) => {
+    (bitmap: ImageBitmap, frameIndex: number) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
 
-      const ctx = canvas.getContext('2d');
+      const isDepth = isDepthMapFeature(infoRef.current?.features?.[featureKeyRef.current]);
+      const ctx = canvas.getContext('2d', { willReadFrequently: isDepth });
       if (!ctx) return;
 
       // 仅在尺寸变化时调整 canvas 分辨率
@@ -80,13 +90,18 @@ export const ImagePanel: React.FC<ImagePanelProps> = ({ params }) => {
       }
 
       ctx.drawImage(bitmap, 0, 0);
+      if (isDepth && depthSmoothing) {
+        const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        smootherRef.current.apply(image.data, canvas.width, canvas.height, frameIndex);
+        ctx.putImageData(image, 0, 0);
+      }
 
       if (!hasImage && mountedRef.current) {
         setHasImage(true);
         setIsLoading(false);
       }
     },
-    [hasImage],
+    [hasImage, depthSmoothing],
   );
 
   const drawBitmapRef = useRef(drawBitmap);
@@ -139,7 +154,7 @@ export const ImagePanel: React.FC<ImagePanelProps> = ({ params }) => {
                 selectedEpisodeRef.current === episode &&
                 featureKeyRef.current === key;
               if (isStillCurrent) {
-                drawBitmapRef.current(bitmap);
+                drawBitmapRef.current(bitmap, frameIndex);
                 bitmap.close();
                 setError(null);
                 setIsLoading(false);
@@ -183,7 +198,7 @@ export const ImagePanel: React.FC<ImagePanelProps> = ({ params }) => {
                 img.src = url;
               });
               const bitmap = await createImageBitmap(img);
-              drawBitmapRef.current(bitmap);
+              drawBitmapRef.current(bitmap, frameIndex);
               bitmap.close();
               setError(null);
               setIsLoading(false);
@@ -218,9 +233,15 @@ export const ImagePanel: React.FC<ImagePanelProps> = ({ params }) => {
 
   const enqueueFrame = useCallback((frameIndex: number) => {
     if (selectedEpisodeRef.current === null) return;
+    lastRequestedFrameRef.current = frameIndex;
     queuedFrameRef.current = frameIndex;
     processQueuedFrameRef.current();
   }, []);
+
+  useEffect(() => {
+    smootherRef.current.reset();
+    enqueueFrame(lastRequestedFrameRef.current);
+  }, [depthSmoothing, enqueueFrame]);
 
   // ─── 订阅帧变化（核心热路径：播放时每帧触发）───
   useEffect(() => {
@@ -235,6 +256,7 @@ export const ImagePanel: React.FC<ImagePanelProps> = ({ params }) => {
     if (selectedEpisodeIndex === null) return;
 
     requestSeqRef.current += 1;
+    smootherRef.current.reset();
     queuedFrameRef.current = null;
     loadingRef.current = false;
 
@@ -290,8 +312,28 @@ export const ImagePanel: React.FC<ImagePanelProps> = ({ params }) => {
 
       {displayRange && (
         <output className="absolute bottom-2 left-2 z-10 rounded bg-black/60 px-2 py-1 text-xs text-white">
-          {displayRange[0] / displayScale}–{displayRange[1] / displayScale} m
+          <span className="mr-1 inline-block h-2 w-2 rounded-full bg-red-500" />
+          {t('panels.image.depthNear')} {displayRange[0] / displayScale} m
+          <span
+            aria-hidden="true"
+            className="mx-2 inline-block h-2 w-12 rounded"
+            style={{
+              background: 'linear-gradient(to right, #900c00, #fd8d09, #c9dd34, #1f968b, #0d0887)',
+            }}
+          />
+          {t('panels.image.depthFar')} {displayRange[1] / displayScale} m
+          <span className="ml-1 inline-block h-2 w-2 rounded-full bg-indigo-500" />
         </output>
+      )}
+      {isDepthMapFeature(info?.features?.[featureKey]) && (
+        <label className="absolute bottom-2 right-2 z-10 flex items-center gap-1 rounded bg-black/60 px-2 py-1 text-xs text-white">
+          <input
+            type="checkbox"
+            checked={depthSmoothing}
+            onChange={(event) => setDepthSmoothing(event.target.checked)}
+          />
+          {t('panels.image.depthSmoothing')}
+        </label>
       )}
       {/* canvas 始终保留，帧更新直接 drawImage，无 React 渲染 */}
       <canvas

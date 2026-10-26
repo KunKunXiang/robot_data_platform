@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getChartSeriesKind, getDefaultChartFeatureKeys } from '@/core';
+import { getChartSeriesKind, getDefaultChartFeatureKeys, getDefaultChartSeriesIds } from '@/core';
 import type { LeRobotInfo } from '@/core';
 
 const info = {
@@ -15,6 +15,34 @@ const info = {
 } as LeRobotInfo;
 
 describe('chart feature selection', () => {
+  it('leaves time series unchecked without hiding them from available dimensions', () => {
+    const dimensions = [
+      {
+        id: 'state',
+        featureKey: 'observation.state',
+        jointName: 'joint1',
+        dimIndex: 0,
+        kind: 'state' as const,
+      },
+      {
+        id: 'time',
+        featureKey: 'observation.source_time',
+        jointName: 'seconds_from_episode_start',
+        dimIndex: 0,
+        kind: 'state' as const,
+      },
+      {
+        id: 'named-time',
+        featureKey: 'observation.extra',
+        jointName: 'time',
+        dimIndex: 0,
+        kind: 'state' as const,
+      },
+    ];
+    expect(getDefaultChartSeriesIds(dimensions)).toEqual(['state']);
+    expect(dimensions).toHaveLength(3);
+  });
+
   it('defaults to numeric observation/action feature keys only', () => {
     expect(getDefaultChartFeatureKeys(info)).toEqual([
       'observation.left_arm',

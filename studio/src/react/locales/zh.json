@@ -510,6 +510,9 @@
     },
     "image": {
       "title": "图像面板",
+      "depthNear": "近",
+      "depthFar": "远",
+      "depthSmoothing": "预览防抖",
       "placeholder": "等待加载图像文件...",
       "debug": {
         "fps": "FPS",

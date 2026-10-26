@@ -1,0 +1,95 @@
+{
+  "source": "/home/zju/lerobot_datasets/PickBread_depth",
+  "output": "/home/zju/lerobot_datasets/PickBread_depth_temporal",
+  "frames": 1703,
+  "evaluation_only": false,
+  "filter": {
+    "method": "motion-gated temporal depth EMA",
+    "version": 1,
+    "depth_unit": "mm",
+    "config": {
+      "alpha": 0.25,
+      "max_depth_change_mm": 60.0,
+      "edge_threshold_mm": 40.0,
+      "rgb_change_threshold": 12,
+      "motion_threshold_px": 1.5,
+      "motion_dilation_px": 9,
+      "max_gap_s": 0.15,
+      "flow_width": 320
+    },
+    "limitations": "Reduces temporal noise; does not establish metric accuracy. Conservative motion detection is imperfect in textureless regions."
+  },
+  "first_6_seconds_patch_metrics": {
+    "right_tray": {
+      "raw": {
+        "min_mm": 618.0,
+        "max_mm": 663.0,
+        "std_mm": 8.862340562566617,
+        "adjacent_step_p90_mm": 13.200000000000017
+      },
+      "filtered": {
+        "min_mm": 619.0,
+        "max_mm": 662.0,
+        "std_mm": 6.815403305910974,
+        "adjacent_step_p90_mm": 4.0
+      }
+    },
+    "left_tray": {
+      "raw": {
+        "min_mm": 771.0,
+        "max_mm": 791.0,
+        "std_mm": 4.131047755177319,
+        "adjacent_step_p90_mm": 6.0
+      },
+      "filtered": {
+        "min_mm": 775.0,
+        "max_mm": 787.0,
+        "std_mm": 2.9073926633266156,
+        "adjacent_step_p90_mm": 2.0
+      }
+    },
+    "table": {
+      "raw": {
+        "min_mm": 794.0,
+        "max_mm": 830.0,
+        "std_mm": 7.660061566976896,
+        "adjacent_step_p90_mm": 18.200000000000017
+      },
+      "filtered": {
+        "min_mm": 795.0,
+        "max_mm": 825.0,
+        "std_mm": 4.86469709003323,
+        "adjacent_step_p90_mm": 5.200000000000017
+      }
+    },
+    "bread": {
+      "raw": {
+        "min_mm": 669.0,
+        "max_mm": 674.0,
+        "std_mm": 0.9900741959975762,
+        "adjacent_step_p90_mm": 1.0
+      },
+      "filtered": {
+        "min_mm": 670.0,
+        "max_mm": 674.0,
+        "std_mm": 0.8722576072086349,
+        "adjacent_step_p90_mm": 1.0
+      }
+    }
+  },
+  "smoothed_pixel_fraction": 0.7309311800917091,
+  "protected_motion_pixel_fraction": 0.23391286299809977,
+  "changed_motion_mask_pixels": 0,
+  "changed_invalid_mask_pixels": 0,
+  "source_data_sha256": {
+    "data/chunk-000/file-000.parquet": "fede28982b2dccf7048bde1d78427d817617d1532a3124504cfc08d7edcadce5",
+    "data/chunk-000/file-001.parquet": "2ffa2fd93095fe0f43e2e6f8c6f3150fcc7b1d72a481f0c9694247b6871ed45a"
+  },
+  "interpretation": "Temporal noise reduction is not proof of improved absolute accuracy; inspect motion and occlusions before using the derived dataset for training.",
+  "validation": {
+    "all_depth_pngs_decode": true,
+    "all_other_parquet_columns_unchanged": true,
+    "all_preview_frames_decode": true,
+    "source_hashes_unchanged": true
+  }
+}

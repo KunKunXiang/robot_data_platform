@@ -394,7 +394,23 @@ LeRobot 数据集中的 16 位单通道 PNG 和 TIFF 深度图会先读取完整
 }
 ```
 
-此设置只控制配色，画面角落会显示米单位的范围，不修改原始毫米深度，也不按显示范围过滤数据。未设置时，按非零深度范围自动着色。已经编码成 MP4 的 `depth_preview` 使用生成时的配色，不会随此设置改变。
+此设置只控制配色，近处显示红色，远处显示蓝紫色，零值保持黑色。画面角落会显示米单位的范围，不修改原始毫米深度，也不按显示范围过滤数据。未设置时，按非零深度范围自动着色。已经编码成 MP4 的 `depth_preview` 使用生成时的配色，不会随此设置改变。
+
+原始深度图面板默认开启「预览防抖」，仅平滑连续播放中较小的颜色变化；大幅变化和无效值立即显示，跳转或切换 Episode 时重置。可取消勾选查看未经平滑的配色。这只影响画面，不修正原始深度噪声，也不改变训练数据或 `depth_preview` 视频。
+
+### 深度时序后处理
+
+对于 `PickBread_depth` 这类已对齐 camera1 的毫米深度，可另外生成一份带时序约束的派生数据集：
+
+```bash
+/home/zju/miniconda3/envs/lerobot/bin/python3 tools/stabilize_depth_dataset.py \
+  --source /home/zju/lerobot_datasets/PickBread_depth \
+  --output /home/zju/lerobot_datasets/PickBread_depth_temporal
+```
+
+此工具在实际 uint16 毫米深度上做运动保护的时序滤波。RGB 光流或颜色变化、深度边界、较大的深度跳变、无效值和时间间断都会阻止历史累积；每个 Episode 独立重置。它不需要重新运行双目网络，但属于后处理，不是给网络增加时序训练损失，也不能纠正持续存在的距离偏差。低纹理区域的运动检测仍可能漏检，训练前应检查动态和遮挡片段。
+
+输出保留其他数值列和 RGB 视频，更新深度 PNG、彩色预览、逐 Episode 与全局深度统计；原数据集保持不变。`meta/temporal_depth_report.json` 记录参数、源文件哈希、噪声对比和校验结果，`validation/temporal-comparison.mp4` 按 RGB／原深度／处理后深度并排显示。可加 `--evaluate 180`，先在独立的输出目录评估前 180 帧；评估输出不包含完整数据集索引。当前工具要求每个 Episode 独占一个完整数据 Parquet，RGB 为固定帧率。
 
 
 ## 导出通过审核的片段

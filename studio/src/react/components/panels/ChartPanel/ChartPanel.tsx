@@ -17,7 +17,7 @@ import { PanelEmptyState, PanelLoadingState } from '../Common/PanelState';
 import { ChartJointFilterDropdown } from './ChartJointFilterDropdown';
 import { buildFeatureFilterTree, getVisibleJointNamesFromSelected } from '@/core';
 import { applyGroupSelection } from '@/core';
-import { getChartSeriesKind, getDefaultChartFeatureKeys } from '@/core';
+import { getChartSeriesKind, getDefaultChartFeatureKeys, getDefaultChartSeriesIds } from '@/core';
 import {
   buildAggregatePreparedData,
   buildJointColorMap,
@@ -250,6 +250,10 @@ const ChartPanelContent: React.FC<ChartPanelProps> = ({ params }) => {
   const allJointNames = useMemo(() => collectUniqueJointNames(chartDimensions), [chartDimensions]);
 
   const allSeriesIds = useMemo(() => chartDimensions.map((d) => d.id), [chartDimensions]);
+  const defaultSeriesIds = useMemo(
+    () => getDefaultChartSeriesIds(chartDimensions),
+    [chartDimensions],
+  );
 
   const chartCore = useMemo(
     () =>
@@ -276,9 +280,9 @@ const ChartPanelContent: React.FC<ChartPanelProps> = ({ params }) => {
   }, [allSeriesIds]);
   useEffect(() => {
     if (selectedSeriesIds.size === 0 && allSeriesIds.length > 0 && !userClearedJointsRef.current) {
-      setSelectedSeriesIds(new Set(allSeriesIds));
+      setSelectedSeriesIds(new Set(defaultSeriesIds));
     }
-  }, [allSeriesIds, selectedSeriesIds.size]);
+  }, [allSeriesIds, defaultSeriesIds, selectedSeriesIds.size]);
 
   const getSeriesStrokeColor = useCallback((seriesId: string, baseColor: string) => {
     const hovered = hoveredSeriesIdsRef.current;

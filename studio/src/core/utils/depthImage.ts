@@ -270,7 +270,8 @@ export function decodeUncompressedGrayscaleTiff(bytes: Uint8Array): GrayscaleTif
 }
 
 function turboColor(t: number): [number, number, number] {
-  const x = Math.min(1, Math.max(0, t));
+  // Warm colors indicate nearby surfaces; cool colors indicate farther ones.
+  const x = 1 - Math.min(1, Math.max(0, t));
   const stops: Array<[number, number, number, number]> = [
     [0, 13, 8, 135],
     [0.25, 31, 150, 139],

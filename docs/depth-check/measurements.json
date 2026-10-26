@@ -1,0 +1,79 @@
+{
+  "dataset": "/home/zju/lerobot_datasets/PickBread_depth",
+  "source": "/home/zju/lerobot_datasets/PickBread_depth/validation/episode_0000",
+  "method": "Raw uint16 millimeter depth; 21x21 pixel patch medians. Distances are camera optical Z, not object height.",
+  "points": [
+    {
+      "label": "Bread A",
+      "pixel_xy": [
+        780,
+        375
+      ],
+      "patch_size": [
+        21,
+        21
+      ],
+      "median_mm": 741.0
+    },
+    {
+      "label": "Bread B",
+      "pixel_xy": [
+        690,
+        480
+      ],
+      "patch_size": [
+        21,
+        21
+      ],
+      "median_mm": 673.0
+    },
+    {
+      "label": "Bread C",
+      "pixel_xy": [
+        865,
+        450
+      ],
+      "patch_size": [
+        21,
+        21
+      ],
+      "median_mm": 677.0
+    },
+    {
+      "label": "Arm",
+      "pixel_xy": [
+        880,
+        630
+      ],
+      "patch_size": [
+        21,
+        21
+      ],
+      "median_mm": 409.0
+    }
+  ],
+  "nearby_table_patches": [
+    {
+      "pixel_xy": [
+        660,
+        375
+      ],
+      "median_mm": 768.0
+    },
+    {
+      "pixel_xy": [
+        585,
+        480
+      ],
+      "median_mm": 716.0
+    },
+    {
+      "pixel_xy": [
+        970,
+        450
+      ],
+      "median_mm": 702.0
+    }
+  ],
+  "limitations": "Nearby table samples are at different image locations; differences are not physical object heights. Absolute accuracy requires independent measurement. No source data or application settings changed."
+}

@@ -15,6 +15,9 @@ set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# Load ROS and optional local MCAP storage plugins before spawning Python tools.
+source "$DIR/scripts/rosbag_environment.sh"
+
 if [ -z "${PYTHON_PATH:-}" ]; then
     for candidate in \
         "/home/zju/miniconda3/envs/lerobot/bin/python3" \

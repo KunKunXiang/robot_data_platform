@@ -10,3 +10,6 @@ robot-server/node_modules/better-sqlite3/build/
 # Python 缓存
 __pycache__/
 *.py[cod]
+
+# Optional machine-local ROS storage plugin overlay (architecture-specific).
+.local_ros/

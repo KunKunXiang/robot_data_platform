@@ -252,6 +252,22 @@ SQLite3 bag（分片录制需保留 `metadata.yaml`）。
 `pyarrow`、`numpy`、`opencv-python`、`av`（含 libx264）。从已加载 ROS 2 环境的
 平台启动脚本运行即可沿用 ROS 路径；缺少依赖时，Studio 会显示服务端错误。
 
+在其他 Ubuntu/ROS 2 Humble 电脑预览 MCAP 时，还需要 ROS 的存储插件；仅安装 Python 的 `mcap` 包不能替代它：
+
+```bash
+sudo apt install ros-humble-rosbag2-storage-mcap
+./start_data_platform.sh
+```
+
+两个启动入口都会通过 `scripts/rosbag_environment.sh` 加载本机 ROS 环境。`ROS_SETUP` 可指定自定义 `setup.bash`。无管理员权限、使用已解压的 ROS 插件时，可把对应架构的插件前缀放到 `.local_ros/opt/ros/humble/`（本机依赖，不提交 Git），或显式指定：
+
+```bash
+ROSBAG_PLUGIN_PREFIX=/path/to/ros/plugin/prefix ./start_data_platform.sh
+```
+
+该前缀应包含 `share/ament_index/` 和 `lib/`。启动脚本会设置 `AMENT_PREFIX_PATH` 与 `LD_LIBRARY_PATH`，使 ROS 能找到插件及其动态库。遇到 `Could not load/open plugin with storage id 'mcap'`，检查的是本机插件和启动环境，不应直接认定源 bag 损坏。修改环境后需重启数据服务，再重新打开预览。
+
+
 ## ROS bag 转 LeRobot ACT 数据集
 
 历史 ROS bag 数据集中的每个 `episode_0000/` 目录都是一个 MCAP bag。可用

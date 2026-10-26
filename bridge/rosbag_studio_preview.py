@@ -14,8 +14,10 @@ from collections import deque
 from fractions import Fraction
 import json
 import math
+import os
 from pathlib import Path
 import re
+import shutil
 import sys
 
 import av
@@ -29,6 +31,9 @@ from sensor_msgs.msg import CompressedImage, Image, JointState
 from std_msgs.msg import Float64MultiArray
 
 PREVIEW_VERSION = 1
+# Bump when per-episode sampling, numeric semantics, or successful video output
+# becomes incompatible. Adding diagnostics or fixing rejected episodes is compatible.
+EPISODE_CACHE_VERSION = 1
 # 相机流比 Episode 起点晚这么多才开始，说明录制开头的订阅匹配没跟上，数据缺失。
 START_SKEW_WARNING_NS = 500_000_000
 STATE = '/joint_states'
@@ -301,7 +306,10 @@ def remux_h264(directory, topic, output, origin, target_shape=None, warnings=Non
                     step = capture_stamp - stamps[-1]
             stamps.append(capture_stamp)
             packet = av.Packet(payload)
-            packet.pts = packet.dts = 0 if previous is None else max(1, capture_stamp - origin)
+            # Multiple buffered frames may predate bag reception. Preserve their
+            # encoded order and strictly increasing DTS rather than assigning
+            # all of them the same 1 ns timestamp and rejecting the episode.
+            packet.pts = packet.dts = 0 if previous is None else max(previous.dts + 1, capture_stamp - origin)
             packet.time_base = Fraction(1, 1_000_000_000)
             packet.stream = stream
             packet.is_keyframe = keyframe
@@ -433,6 +441,104 @@ def build_episode(directory, root, output, fps, index, progress, hints, offset, 
     }
 
 
+def episode_source_files(root, directory):
+    files = [p for p in directory.iterdir() if p.is_file() and not p.is_symlink()
+             and (p.suffix in ('.mcap', '.db3') or p.name == 'metadata.yaml')]
+    sidecar = root / f'{directory.name}.json' if directory != root else root / 'episode.json'
+    if sidecar.is_file():
+        files.append(sidecar)
+    return [[p.relative_to(root).as_posix(), p.stat().st_size, p.stat().st_mtime_ns]
+            for p in sorted(files)]
+
+
+def cached_episode_candidates(root, fps):
+    candidates = {}
+    base = root / '.lerobot-web/studio-rosbag'
+    if not base.is_dir() or base.is_symlink():
+        return candidates
+    for cache in sorted(base.iterdir(), reverse=True):
+        if cache.is_symlink() or not cache.is_dir() or not re.fullmatch(r'[a-f0-9]{64}', cache.name):
+            continue
+        try:
+            info = json.loads((cache / 'meta/info.json').read_text())
+            preview = json.loads((cache / 'meta/rosbag_preview.json').read_text())
+            if info['fps'] != fps or preview.get('episode_cache_version') != EPISODE_CACHE_VERSION:
+                continue
+            rows = {row['episode_index']: row for row in
+                    map(json.loads, (cache / 'meta/episodes.jsonl').read_text().splitlines())}
+            for episode in preview['episodes']:
+                if 'source_files' in episode and episode['episode_index'] in rows:
+                    candidates.setdefault(episode['source_episode'], []).append(
+                        (cache, info, preview, rows[episode['episode_index']], episode))
+        except (OSError, KeyError, TypeError, ValueError):
+            # A stale or incomplete cache must never prevent reading the source bag.
+            continue
+    return candidates
+
+
+def reuse_episode(directory, root, output, index, hints, offset, tasks, candidates):
+    source_name = directory.relative_to(root).as_posix()
+    signature = episode_source_files(root, directory)
+    for cache, info, preview, row, provenance in candidates.get(source_name, []):
+        if provenance['source_files'] != signature:
+            continue
+        written = []
+        try:
+            old_index = int(row['episode_index'])
+            if old_index < 0:
+                continue
+            def cached_file(relative):
+                file = cache / relative
+                if not file.is_file() or not file.resolve().is_relative_to(cache.resolve()):
+                    raise ValueError('预览缓存文件缺失或越界')
+                return file
+            table = pq.read_table(cached_file(
+                f'data/chunk-{old_index // 1000:03d}/episode_{old_index:06d}.parquet'))
+            count = table.num_rows
+            if count != row['length'] or count < 1:
+                continue
+            task = row['tasks'][0]
+            numeric_keys = set(table.column_names) - {'timestamp', 'frame_index', 'episode_index', 'index', 'task_index'}
+            video_keys = {f'observation.images.{camera}' for camera in provenance['cameras']}
+            specs = {key: info['features'][key] for key in numeric_keys | video_keys}
+            if any(key in hints and specs[key] != hints[key] for key in specs):
+                continue
+            videos = {}
+            for key in video_keys:
+                if not re.fullmatch(r'observation\.images\.[A-Za-z0-9_]+', key):
+                    raise ValueError('预览缓存相机名称无效')
+                videos[key] = cached_file(
+                    f'videos/chunk-{old_index // 1000:03d}/{key}/episode_{old_index:06d}.mp4')
+            # Episode insertion/removal changes dense IDs, global row offsets and
+            # task indices. Rebase those columns, retaining source timestamps/data.
+            task_index = tasks.index(task) if task in tasks else len(tasks)
+            for key, values in [('episode_index', [index] * count),
+                                ('index', range(offset, offset + count)),
+                                ('task_index', [task_index] * count)]:
+                table = table.set_column(table.schema.get_field_index(key), key, pa.array(values, pa.int64()))
+            for key, source in videos.items():
+                target = output / f'videos/chunk-{index // 1000:03d}/{key}/episode_{index:06d}.mp4'
+                target.parent.mkdir(parents=True, exist_ok=True)
+                written.append(target)
+                try:
+                    os.link(source, target)
+                except OSError:
+                    shutil.copyfile(source, target)
+            target = output / f'data/chunk-{index // 1000:03d}/episode_{index:06d}.parquet'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            written.append(target)
+            pq.write_table(table, target)
+            warnings = [issue['reason'] for issue in preview.get('issues', [])
+                        if issue.get('source_episode') == source_name and issue.get('level') == 'warning']
+            return {'count': count, 'task': task, 'specs': specs, 'warnings': warnings,
+                    'row': {'episode_index': index, 'length': count, 'tasks': [task]},
+                    'provenance': {**provenance, 'episode_index': index}, 'reused': True}
+        except (OSError, KeyError, IndexError, TypeError, ValueError):
+            for file in written:
+                file.unlink(missing_ok=True)
+    return None
+
+
 def build(root, output, fps):
     paths = episodes(root)
     output.mkdir(parents=True, exist_ok=False)
@@ -440,12 +546,20 @@ def build(root, output, fps):
     meta.mkdir()
     episode_rows, provenance, tasks, issues = [], [], [], []
     feature_specs = {}
+    candidates = cached_episode_candidates(root, fps)
+    reused = 0
     total = 0
     for index, directory in enumerate(paths):
         emit(f'读取 {directory.name}', episode=index + 1, total=len(paths))
         try:
-            episode = build_episode(directory, root, output, fps, len(episode_rows),
-                                    (index + 1, len(paths)), feature_specs, total, tasks)
+            episode = reuse_episode(directory, root, output, len(episode_rows), feature_specs, total, tasks, candidates)
+            if episode is not None:
+                reused += 1
+                emit(f'{directory.name}: 复用已有预览', episode=index + 1, total=len(paths))
+            else:
+                episode = build_episode(directory, root, output, fps, len(episode_rows),
+                                        (index + 1, len(paths)), feature_specs, total, tasks)
+            episode['provenance']['source_files'] = episode_source_files(root, directory)
         except Exception as error:
             # 单个 Episode 坏掉不影响其余数据：跳过后在预览元数据里列出原因。
             issues.append({'source_episode': directory.relative_to(root).as_posix(),
@@ -478,6 +592,7 @@ def build(root, output, fps):
     (meta / 'episodes.jsonl').write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in episode_rows))
     (meta / 'tasks.jsonl').write_text(''.join(json.dumps({'task_index': i, 'task': task}, ensure_ascii=False) + '\n' for i, task in enumerate(tasks)))
     (meta / 'rosbag_preview.json').write_text(json.dumps({'version': PREVIEW_VERSION, 'episodes': provenance,
+        'episode_cache_version': EPISODE_CACHE_VERSION, 'reused_episodes': reused,
         'issues': issues,
         'depth_display_range_metres': [0, 5], 'sampling': 'bag receive clock; nearest state, previous command; H264 keeps original access units and capture cadence, holding the first decodable IDR before the next frame; other videos hold last image',
         'training_export': False}, ensure_ascii=False, indent=2))

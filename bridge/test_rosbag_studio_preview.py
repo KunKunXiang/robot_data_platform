@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
+import rosbag_studio_preview as preview_module
 
 import av
 import cv2
@@ -61,6 +63,80 @@ def hashes(root):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_episode_cache_reuses_videos_and_rebases_inserted_episode(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'dataset'; root.mkdir()
+            fixture(root / 'episode_0001'); fixture(root / 'episode_0002')
+            (root / 'episode_0001.json').write_text(json.dumps({'task': 'old task'}))
+            (root / 'episode_0002.json').write_text(json.dumps({'task': 'old task'}))
+            base = root / '.lerobot-web/studio-rosbag'
+            old = base / ('a' * 64)
+            build(root, old, 15)
+            fixture(root / 'episode_0000')
+            (root / 'episode_0000.json').write_text(json.dumps({'task': 'new first task'}))
+            output = base / ('b' * 64)
+            with mock.patch.object(preview_module, 'build_episode', wraps=preview_module.build_episode) as rebuilt:
+                build(root, output, 15)
+            self.assertEqual([call.args[0].name for call in rebuilt.call_args_list], ['episode_0000'])
+            meta = json.loads((output / 'meta/rosbag_preview.json').read_text())
+            self.assertEqual(meta['reused_episodes'], 2)
+            table = pq.read_table(output / 'data/chunk-000/episode_000001.parquet').to_pydict()
+            self.assertEqual(table['episode_index'], [1] * 13)
+            self.assertEqual(table['index'], list(range(13, 26)))
+            self.assertEqual(table['task_index'], [1] * 13)
+            old_video = old / 'videos/chunk-000/observation.images.camera2/episode_000000.mp4'
+            new_video = output / 'videos/chunk-000/observation.images.camera2/episode_000001.mp4'
+            self.assertEqual(old_video.stat().st_ino, new_video.stat().st_ino)
+            self.assertEqual(old_video.read_bytes(), new_video.read_bytes())
+            # A changed task sidecar invalidates only that source episode.
+            (root / 'episode_0001.json').write_text(json.dumps({'task': 'changed task'}))
+            next_output = base / ('c' * 64)
+            with mock.patch.object(preview_module, 'build_episode', wraps=preview_module.build_episode) as rebuilt:
+                build(root, next_output, 15)
+            self.assertEqual([call.args[0].name for call in rebuilt.call_args_list], ['episode_0001'])
+            self.assertEqual(json.loads((next_output / 'meta/rosbag_preview.json').read_text())['reused_episodes'], 2)
+
+    def test_missing_cached_video_falls_back_to_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / 'dataset'; root.mkdir()
+            fixture(root / 'episode_0000')
+            base = root / '.lerobot-web/studio-rosbag'
+            old = base / ('a' * 64); build(root, old, 15)
+            next((old / 'videos').rglob('*.mp4')).unlink()
+            output = base / ('b' * 64)
+            with mock.patch.object(preview_module, 'build_episode', wraps=preview_module.build_episode) as rebuilt:
+                build(root, output, 15)
+            self.assertEqual(rebuilt.call_count, 1)
+            self.assertEqual(json.loads((output / 'meta/rosbag_preview.json').read_text())['reused_episodes'], 0)
+            self.assertEqual(len(list((output / 'videos').rglob('*.mp4'))), 4)
+
+    def test_h264_buffered_frames_before_bag_start_are_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original = Path(folder) / 'original'; fixture(original)
+            bag = Path(folder) / 'buffered'
+            writer = rosbag2_py.SequentialWriter()
+            writer.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id='mcap'), rosbag2_py.ConverterOptions('cdr', 'cdr'))
+            writer.create_topic(rosbag2_py.TopicMetadata(name='/camera2/image_h264', type='sensor_msgs/msg/CompressedImage', serialization_format='cdr'))
+            source = reader_for(original, ['/camera2/image_h264'])
+            for i, delta in enumerate([-100_000_000, -60_000_000, -30_000_000, 0, 40_000_000]):
+                _, raw, _ = source.read_next()
+                message = deserialize_message(raw, CompressedImage)
+                capture = EPOCH + delta
+                message.header.stamp.sec = capture // 1_000_000_000
+                message.header.stamp.nanosec = capture % 1_000_000_000
+                writer.write('/camera2/image_h264', serialize_message(message), EPOCH + i * 200_000_000)
+            del writer
+            output = Path(folder) / 'native.mp4'
+            remux_h264(bag, '/camera2/image_h264', output, EPOCH)
+            with av.open(str(output)) as container:
+                decoded = list(container.decode(video=0))
+            reference = list(frames(original, '/camera2/image_h264', 'sensor_msgs/msg/CompressedImage'))
+            self.assertEqual(len(decoded), 5)
+            stamps = [frame.pts for frame in decoded]
+            self.assertTrue(all(b > a for a, b in zip(stamps, stamps[1:])))
+            for actual, (_, expected) in zip(decoded, reference):
+                np.testing.assert_array_equal(actual.to_ndarray(format='bgr24'), expected)
+
     def test_mcap_multicamera_depth_and_numeric_alignment(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / 'dataset'; root.mkdir()

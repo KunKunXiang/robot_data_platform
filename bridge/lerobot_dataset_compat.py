@@ -103,17 +103,22 @@ def resume_dataset(
         )
         return resume(repo_id=repo_id, root=root, **options)
 
-    dataset = LeRobotDataset(repo_id, root=root, video_backend=video_backend)
+    options = {}
+    if "video_backend" in inspect.signature(LeRobotDataset).parameters:
+        options["video_backend"] = video_backend
+    dataset = LeRobotDataset(repo_id, root=root, **options)
     dataset.start_image_writer(num_processes=0, num_threads=image_writer_threads)
     return dataset
 
 
 def finalize_dataset(dataset: LeRobotDataset) -> None:
+    # Legacy finalize flushes Parquet but does not stop PNG worker threads.
+    stop_writer = getattr(dataset, "stop_image_writer", None)
+    if callable(stop_writer):
+        stop_writer()
     finalize = getattr(dataset, "finalize", None)
     if callable(finalize):
         finalize()
-        return
-    dataset.stop_image_writer()
 
 
 def cancel_dataset(dataset: LeRobotDataset) -> None:

@@ -2,18 +2,22 @@
 """Convert synchronized SO-101 ROS2 MCAP episodes into a LeRobot v3 dataset.
 
 The recorder stores controller targets and actual joint feedback separately.
-ACT must learn the former as ``action`` and use the latter as
+Policies learn the former as ``action`` and use the latter as
 ``observation.state``.  This tool samples all streams onto a fixed clock so
-that the resulting LeRobot episode has an honest, constant FPS.
+that output video has a constant FPS; source_time retains gaps from omitted samples.
 """
 
 from __future__ import annotations
 
 import argparse
 import bisect
+import gc
 import json
+import os
 import shutil
 import sys
+import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,7 +32,8 @@ from std_msgs.msg import Float64MultiArray
 # Keep the converter self-contained while reusing the repository's LeRobot API
 # compatibility layer.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bridge"))
-from lerobot_dataset_compat import create_dataset, finalize_dataset
+from lerobot_dataset_compat import create_dataset, finalize_dataset, resume_dataset
+from conversion_support import configured_encoders, load_checkpoint, require_encoder, write_json
 
 
 JOINT_NAMES = ["1", "2", "3", "4", "5", "6"]
@@ -73,64 +78,46 @@ def image_from_message(message: Image) -> np.ndarray:
     return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
 
 
-def fixed_joint_state(message: JointState) -> np.ndarray | None:
+def fixed_joint_state(message: JointState) -> np.ndarray:
     values = {name: value for name, value in zip(message.name, message.position)}
     if any(name not in values for name in JOINT_NAMES):
-        return None
+        raise ValueError("Joint feedback must contain joints 1..6")
     return np.asarray([values[name] for name in JOINT_NAMES], dtype=np.float32)
 
 
-def h264_nal_type(payload: bytes) -> int:
-    """返回 payload 里第一个 NAL 的类型；找不到起始码时返回 -1。"""
-    for marker, offset in ((b"\x00\x00\x00\x01", 4), (b"\x00\x00\x01", 3)):
-        start = payload.find(marker)
-        if start >= 0 and start + offset < len(payload):
-            return payload[start + offset] & 0x1F
-    return -1
-
-
 class H264Frames:
-    """H264 相机流：用 PyAV 顺序解码，按帧号取图。
+    """Decode access units in bag order; map monotonic, no-B-frame source stamps.
 
-    bag 里的帧是 AU 对齐、已插入 SPS/PPS 的 Annex-B 流，且编码器关闭了 B 帧，
-    所以解码顺序与消息顺序一一对应，帧号可以直接映射到 header.stamp。
+    Drop the incomplete initial GOP and verify decoded count before committing
+    an episode. Reordered capture stamps are refused instead of silently pairing
+    frames with the wrong timestamps.
     """
 
-    def __init__(self, timestamps: list[int], payloads: list[bytes]):
-        if not payloads:
-            raise ValueError("h264 相机没有收到任何帧")
-        try:
-            import av
-        except ImportError as error:  # pragma: no cover
-            raise ValueError(f"缺少 PyAV，无法解码 h264: {error}") from error
+    def __init__(self, timestamps: list[int], payloads: list[bytes], decoder_threads: int = 8):
+        import av
         import io
+        import re
 
-        # 录制起点可能落在 GOP 中间：第一个 SPS/IDR 之前的 P 帧没有参考帧，
-        # 解不出来。丢掉这段残帧，并把时间戳一起裁掉，保证帧号与 stamp 仍然对齐。
-        start = 0
+        start = None
         for index, payload in enumerate(payloads):
-            if h264_nal_type(payload) in (5, 7):
+            types = {payload[m.end()] & 31 for m in re.finditer(b"\x00\x00\x01", payload)
+                     if m.end() < len(payload)}
+            if {5, 7, 8}.issubset(types):
                 start = index
                 break
-        if start > 0:
-            timestamps = timestamps[start:]
-            payloads = payloads[start:]
-
-        self.timestamps = timestamps
-        stream = b"".join(payloads)
-        # 先完整解一次确认帧数与消息数一致，避免帧号与时间戳错位。
-        count = 0
-        with av.open(io.BytesIO(stream), format="h264") as probe:
-            for _ in probe.decode(video=0):
-                count += 1
-        if count != len(timestamps):
-            raise ValueError(
-                f"h264 解出 {count} 帧，但可用消息有 {len(timestamps)} 条；"
-                "录制阶段丢帧，无法按帧号对齐时间戳")
-        self.container = av.open(io.BytesIO(stream), format="h264")
+        if start is None:
+            raise ValueError("No complete SPS/PPS/IDR access unit in H264 stream")
+        self.timestamps = timestamps[start:]
+        self.dropped_prefix = start
+        if any(b <= a for a, b in zip(self.timestamps, self.timestamps[1:])):
+            raise ValueError("H264 capture timestamps are not strictly increasing; frame mapping needs inspection")
+        self.container = av.open(io.BytesIO(b"".join(payloads[start:])), format="h264")
+        self.container.streams.video[0].thread_type = "AUTO"
+        self.container.streams.video[0].thread_count = decoder_threads
         self.decoder = self.container.decode(video=0)
         self.cursor = -1
         self.cache: dict[int, np.ndarray] = {}
+        self.closed = False
 
     def nearest_index(self, timestamp: int, max_delta_ns: int):
         index = bisect.bisect_left(self.timestamps, timestamp)
@@ -144,21 +131,30 @@ class H264Frames:
         while self.cursor < index:
             picture = next(self.decoder, None)
             if picture is None:
-                raise ValueError(f"h264 解码提前结束，缺少第 {self.cursor + 1} 帧")
+                raise ValueError("H264 decoder ended before timestamp list")
+            if picture.pict_type == 3:
+                raise ValueError("B-frame H264 requires a presentation timestamp mapping")
             self.cursor += 1
-            self.cache[self.cursor] = picture.to_ndarray(format="bgr24")
-            for stale in [key for key in self.cache if key < self.cursor - 3]:
-                del self.cache[stale]
+            if self.cursor == index:
+                self.cache = {index: picture.to_ndarray(format="bgr24")}
         if index not in self.cache:
-            raise ValueError(f"第 {index} 帧已超出解码缓存窗口")
+            raise ValueError("Nonmonotonic camera sample")
         return self.cache[index]
 
-    def close(self) -> None:
-        self.container.close()
-
-
-def build_video_frames(timestamps: list[int], payloads: list[bytes]) -> "H264Frames":
-    return H264Frames(timestamps, payloads)
+    def close(self, validate: bool = True) -> None:
+        if self.closed:
+            return
+        try:
+            if validate:
+                for picture in self.decoder:
+                    if picture.pict_type == 3:
+                        raise ValueError("B-frame H264 requires a presentation timestamp mapping")
+                    self.cursor += 1
+                if self.cursor + 1 != len(self.timestamps):
+                    raise ValueError(f"H264 decoded frames {self.cursor + 1} != timestamps {len(self.timestamps)}")
+        finally:
+            self.container.close()
+            self.closed = True
 
 
 def detect_camera_source(topic_types: dict[str, str], requested: str) -> str:
@@ -173,7 +169,18 @@ def detect_camera_source(topic_types: dict[str, str], requested: str) -> str:
     raise ValueError("bag 里既没有 H264 也没有 raw 相机话题")
 
 
-def read_episode(path: Path, camera_source: str = "auto"
+def message_timestamp(message, received: int, source: str) -> int:
+    if source == "received":
+        return received
+    stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
+    if stamp <= 0 or abs(stamp - received) > 60_000_000_000:
+        raise ValueError("Missing capture timestamp or clocks differ by over 60 seconds; "
+                         "inspect recording or explicitly use --timestamp-source received")
+    return stamp
+
+
+def read_episode(path: Path, camera_source: str = "auto",
+                 timestamp_source: str = "header", decoder_threads: int = 8
                  ) -> tuple[dict[str, Any], dict[str, "H264Frames"]]:
     reader = rosbag2_py.SequentialReader()
     reader.open(rosbag2_py.StorageOptions(uri=str(path), storage_id="mcap"), rosbag2_py.ConverterOptions("cdr", "cdr"))
@@ -202,52 +209,48 @@ def read_episode(path: Path, camera_source: str = "auto"
         if topic == cameras[0] or topic == cameras[1]:
             key = "camera1" if topic == cameras[0] else "camera2"
             if camera_source == "h264":
-                data[key].append(timestamp)
-                h264_payloads[topic].append(bytes(deserialize_message(raw, CompressedImage).data))
+                message = deserialize_message(raw, CompressedImage)
+                data[key].append(message_timestamp(message, timestamp, timestamp_source))
+                h264_payloads[topic].append(bytes(message.data))
             else:
-                data[key].append(Timed(timestamp, image_from_message(deserialize_message(raw, Image))))
+                message = deserialize_message(raw, Image)
+                data[key].append(Timed(message_timestamp(message, timestamp, timestamp_source), image_from_message(message)))
         elif topic in optional:
+            message = deserialize_message(raw, CompressedImage)
             data[optional[topic]].append(
-                Timed(timestamp, bytes(deserialize_message(raw, CompressedImage).data)))
+                Timed(message_timestamp(message, timestamp, timestamp_source), bytes(message.data)))
         elif topic == STATE_TOPIC:
-            value = fixed_joint_state(deserialize_message(raw, JointState))
-            if value is not None:
-                data["state"].append(Timed(timestamp, value))
+            message = deserialize_message(raw, JointState)
+            value = fixed_joint_state(message)
+            data["state"].append(Timed(message_timestamp(message, timestamp, timestamp_source), value))
         elif topic == ARM_COMMAND_TOPIC:
             value = list(deserialize_message(raw, Float64MultiArray).data)
-            if len(value) == 5:
-                data["arm_command"].append(Timed(timestamp, value))
+            if len(value) != 5:
+                raise ValueError("Arm command must contain five joint targets")
+            data["arm_command"].append(Timed(timestamp, value))
         elif topic == GRIPPER_COMMAND_TOPIC:
             value = list(deserialize_message(raw, Float64MultiArray).data)
-            if len(value) == 1:
-                data["gripper_command"].append(Timed(timestamp, value[0]))
+            if len(value) != 1:
+                raise ValueError("Gripper command must contain one target")
+            data["gripper_command"].append(Timed(timestamp, value[0]))
 
+    for key, samples in data.items():
+        if not samples:
+            raise ValueError(f"Required stream is empty: {key}")
+        if not (camera_source == "h264" and key in ("camera1", "camera2")):
+            samples.sort(key=lambda item: item.timestamp)
     videos: dict[str, "H264Frames"] = {}
     if camera_source == "h264":
         for key, topic in (("camera1", cameras[0]), ("camera2", cameras[1])):
-            videos[key] = build_video_frames(data[key], h264_payloads[topic])
+            try:
+                videos[key] = H264Frames(data[key], h264_payloads[topic], decoder_threads)
+            except BaseException:
+                for video in videos.values():
+                    video.close(validate=False)
+                raise
         data["camera1"] = []
         data["camera2"] = []
     return data, videos
-
-
-def nearest(samples: list[Timed], timestamp: int, max_delta_ns: int) -> Timed | None:
-    timestamps = [sample.timestamp for sample in samples]
-    index = bisect.bisect_left(timestamps, timestamp)
-    candidates = [samples[i] for i in (index - 1, index) if 0 <= i < len(samples)]
-    if not candidates:
-        return None
-    result = min(candidates, key=lambda sample: abs(sample.timestamp - timestamp))
-    return result if abs(result.timestamp - timestamp) <= max_delta_ns else None
-
-
-def previous(samples: list[Timed], timestamp: int, max_age_ns: int) -> Timed | None:
-    timestamps = [sample.timestamp for sample in samples]
-    index = bisect.bisect_right(timestamps, timestamp) - 1
-    if index < 0:
-        return None
-    result = samples[index]
-    return result if timestamp - result.timestamp <= max_age_ns else None
 
 
 def fit_resize(image: np.ndarray, box: tuple[int, int]) -> np.ndarray:
@@ -269,7 +272,7 @@ def camera_sample(images, video, timestamp: int, max_delta_ns: int, size):
             return None
         image, stamp = video.frame(index), video.timestamps[index]
     else:
-        sample = nearest(images, timestamp, max_delta_ns)
+        sample = select_sample(images, [item.timestamp for item in images], timestamp, max_delta_ns)
         if sample is None:
             return None
         image, stamp = sample.value, sample.timestamp
@@ -300,148 +303,253 @@ def features(shapes: dict[str, tuple[int, ...]]) -> dict[str, dict[str, Any]]:
     return spec
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Convert SO-101 MCAP ROS bags to a LeRobot ACT dataset")
-    parser.add_argument("input", type=Path, help="dataset directory containing episode_0000/ directories")
-    parser.add_argument("--output", type=Path, help="new LeRobot dataset directory; required unless --dry-run")
-    parser.add_argument("--repo-id", default="local/so101_act")
-    parser.add_argument("--fps", type=int, default=30,
-                        help="fixed training sample rate; default matches the 30 Hz camera, "
-                             "drop to 15 to halve dataset size")
-    parser.add_argument("--task", default="", help="fallback task when episode sidecar has none")
-    parser.add_argument("--episodes", nargs="*", type=int, help="episode indexes to convert")
-    parser.add_argument("--max-image-skew-ms", type=float, default=20.0,
-                        help="max distance between a sample and its nearest image (30 Hz -> 33 ms period)")
-    parser.add_argument("--max-state-skew-ms", type=float, default=20.0,
-                        help="max distance between a sample and its nearest joint_states (100 Hz)")
-    parser.add_argument("--max-stereo-skew-ms", type=float, default=20.0,
-                        help="max timestamp difference between the paired left/right frames")
-    parser.add_argument("--max-command-age-ms", type=float, default=40.0)
-    parser.add_argument("--camera-source", choices=("auto", "raw", "h264"), default="auto",
-                        help="相机输入类型：auto 优先用 H264，其次 raw")
-    parser.add_argument("--image-width", type=int, default=1280,
-                        help="输出图像宽度，0 表示保持录制分辨率（4K 会很吃内存）")
-    parser.add_argument("--image-height", type=int, default=720,
-                        help="输出图像高度，0 表示保持录制分辨率")
-    parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
-    if args.fps < 1 or args.fps > 30:
-        parser.error("--fps must be between 1 and 30")
-    if not args.dry_run and args.output is None:
-        parser.error("--output is required unless --dry-run")
-    episode_paths = sorted(path for path in args.input.glob("episode_*") if path.is_dir())
-    if args.episodes is not None:
-        wanted = {f"episode_{item:04d}" for item in args.episodes}
-        episode_paths = [path for path in episode_paths if path.name in wanted]
-    if not episode_paths:
-        parser.error("no episode directories found")
-    if args.output and args.output.exists() and not args.dry_run:
-        parser.error(f"output already exists: {args.output}")
+def select_sample(samples: list[Timed], stamps: list[int], timestamp: int,
+                  tolerance: int, causal: bool = False) -> Timed | None:
+    index = (bisect.bisect_right(stamps, timestamp) - 1 if causal
+             else bisect.bisect_left(stamps, timestamp))
+    candidates = [index] if causal else [index - 1, index]
+    candidates = [i for i in candidates if 0 <= i < len(stamps)]
+    if not candidates:
+        return None
+    best = min(candidates, key=lambda i: abs(stamps[i] - timestamp))
+    return samples[best] if abs(stamps[best] - timestamp) <= tolerance else None
 
-    image_limit = int(args.max_image_skew_ms * 1_000_000)
-    state_limit = int(args.max_state_skew_ms * 1_000_000)
-    command_limit = int(args.max_command_age_ms * 1_000_000)
-    stereo_limit = int(args.max_stereo_skew_ms * 1_000_000)
-    period = round(1_000_000_000 / args.fps)
-    image_size = (args.image_width, args.image_height) if args.image_width > 0 and args.image_height > 0 else None
+
+def episode_records(streams, videos, args, report):
+    """Yield one synchronized RGB/state/action record at a time (bounded RAM)."""
+    stamps = {key: [x.timestamp for x in items] for key, items in streams.items() if items}
+    start = max([items[0] for items in stamps.values()] + [v.timestamps[0] for v in videos.values()])
+    end = min([items[-1] for items in stamps.values()] + [v.timestamps[-1] for v in videos.values()])
+    if end <= start:
+        raise ValueError('Streams have no overlapping interval')
+    report.update(duration_s=(end - start) / 1e9, skipped={key: 0 for key in streams},
+                  frames=0, max_stereo_skew_ms=0., max_source_gap_s=0.,
+                  dropped_initial_h264_frames={key: v.dropped_prefix for key, v in videos.items()})
+    report['skipped']['stereo_pair'] = 0
+    image_size = (args.image_width, args.image_height) if args.image_width else None
+    last = None
+    for timestamp in range(start, end + 1, round(1e9 / args.fps)):
+        c1 = camera_sample(streams['camera1'], videos.get('camera1'), timestamp,
+                           args.image_limit_ns, image_size)
+        c2 = camera_sample(streams['camera2'], videos.get('camera2'),
+                           c1.timestamp if c1 else timestamp, args.image_limit_ns, image_size)
+        values = {'camera1': c1, 'camera2': c2}
+        for key in stamps:
+            if key in ('camera1', 'camera2'):
+                continue
+            causal = key in ('arm_command', 'gripper_command')
+            limit = args.command_limit_ns if causal else (args.state_limit_ns if key == 'state' else args.image_limit_ns)
+            values[key] = select_sample(streams[key], stamps[key], timestamp, limit, causal)
+        missing = [key for key, value in values.items() if value is None]
+        if missing:
+            for key in missing:
+                report['skipped'][key] += 1
+            continue
+        skew = abs(c1.timestamp - c2.timestamp)
+        if skew > args.stereo_limit_ns:
+            report['skipped']['stereo_pair'] += 1
+            continue
+        state = values['state'].value
+        action = np.asarray([*values['arm_command'].value, values['gripper_command'].value], np.float32)
+        if not np.isfinite(state).all() or not np.isfinite(action).all():
+            raise ValueError('Nonfinite state/action values')
+        images = {'camera1': c1.value, 'camera2': c2.value}
+        for key in ('camera3', 'camera4'):
+            if key not in values:
+                continue
+            image = cv2.imdecode(np.frombuffer(values[key].value, np.uint8), cv2.IMREAD_COLOR)
+            if image is None:
+                raise ValueError(f'{key}: JPEG decode failed')
+            images[key] = fit_resize(image, image_size) if image_size else image
+        record = {'observation.state': state, 'action': action,
+                  'observation.source_time': np.asarray([(timestamp - start) / 1e9], np.float64),
+                  'observation.stereo_skew': np.asarray([skew / 1e9], np.float32)}
+        record.update({f'observation.images.{key}': cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+                       for key, image in images.items()})
+        report['frames'] += 1
+        report['max_stereo_skew_ms'] = max(report['max_stereo_skew_ms'], skew / 1e6)
+        if last is not None:
+            report['max_source_gap_s'] = max(report['max_source_gap_s'], (timestamp - last) / 1e9)
+        last = timestamp
+        yield record
+        if args.limit_frames and report['frames'] >= args.limit_frames:
+            break
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description='Convert SO-101 ROS2 bags to RGB-only LeRobot v3 (ACT / pi0.5)')
+    parser.add_argument('input', type=Path)
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--repo-id', default='local/so101_rgb')
+    parser.add_argument('--fps', type=int, default=30)
+    parser.add_argument('--task', default='', help='fallback task if an episode JSON has no task')
+    parser.add_argument('--episodes', nargs='*', type=int)
+    parser.add_argument('--max-image-skew-ms', type=float, default=20.)
+    parser.add_argument('--max-state-skew-ms', type=float, default=20.)
+    parser.add_argument('--max-stereo-skew-ms', type=float, default=20.)
+    parser.add_argument('--max-command-age-ms', type=float, default=40.)
+    parser.add_argument('--camera-source', choices=('auto', 'raw', 'h264'), default='auto')
+    parser.add_argument('--timestamp-source', choices=('header', 'received'), default='header')
+    parser.add_argument('--image-width', type=int, default=1280)
+    parser.add_argument('--image-height', type=int, default=720)
+    parser.add_argument('--image-writer-threads', '--writer-threads', type=int, default=min(20, os.cpu_count() or 1))
+    parser.add_argument('--decoder-threads', type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument('--opencv-threads', type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument('--encoder-threads', type=int, default=max(1, (os.cpu_count() or 1) // 4))
+    parser.add_argument('--gpu-encode', action='store_true', help='four-camera parallel NVIDIA NVENC encoding')
+    parser.add_argument('--video-quality', type=int, default=23, help='CPU CRF / NVENC CQ (not equivalent quality scales)')
+    parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--limit-frames', type=int, help='small-sample verification only; fixed across resume')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args(argv)
+    if not 1 <= args.fps <= 30:
+        parser.error('--fps must be between 1 and 30')
+    if not args.dry_run and args.output is None:
+        parser.error('--output is required unless --dry-run')
+    if args.resume and (args.dry_run or args.output is None):
+        parser.error('--resume requires --output and cannot be combined with --dry-run')
+    if args.image_width < 0 or args.image_height < 0 or bool(args.image_width) != bool(args.image_height):
+        parser.error('image dimensions must both be positive or both zero (preserve source size)')
+    if any(value < 1 for value in (args.decoder_threads, args.opencv_threads, args.encoder_threads, args.image_writer_threads)):
+        parser.error('thread counts must be positive')
+    if args.limit_frames is not None and args.limit_frames < 1:
+        parser.error('--limit-frames must be positive')
+    if not 0 <= args.video_quality <= 51:
+        parser.error('--video-quality must be between 0 and 51')
+    for key, value in (('image', args.max_image_skew_ms), ('state', args.max_state_skew_ms),
+                       ('stereo', args.max_stereo_skew_ms), ('command', args.max_command_age_ms)):
+        if not np.isfinite(value) or value <= 0:
+            parser.error('alignment tolerances must be finite and positive')
+        setattr(args, key + '_limit_ns', round(value * 1e6))
+    args.input = args.input.resolve()
+    if args.output:
+        args.output = args.output.resolve()
+        if args.output == args.input or args.output.is_relative_to(args.input):
+            parser.error('output must be outside the source dataset')
+        if args.output.exists() and not (args.resume or args.dry_run):
+            parser.error(f'output already exists: {args.output}')
+    return args
+
+
+def main(argv=None) -> None:
+    args = parse_args(argv)
+    sources = sorted(p for p in args.input.glob('episode_*') if p.is_dir())
+    if args.episodes is not None:
+        wanted = {f'episode_{item:04d}' for item in args.episodes}
+        sources = [p for p in sources if p.name in wanted]
+        if {p.name for p in sources} != wanted:
+            raise ValueError('Some requested episodes do not exist')
+    if not sources:
+        raise ValueError('No episode directories found')
+    cv2.setNumThreads(args.opencv_threads)
+    encoding = {'encoder': 'h264_nvenc' if args.gpu_encode else 'libx264',
+                'quality': args.video_quality, 'threads': args.encoder_threads}
+    config = {key: getattr(args, key) for key in (
+        'fps', 'camera_source', 'timestamp_source', 'image_limit_ns', 'state_limit_ns',
+        'command_limit_ns', 'stereo_limit_ns', 'task', 'limit_frames')}
+    config.update(input=str(args.input), image_size=[args.image_width, args.image_height],
+                  depth=False, rgb_rectification=False, joint_units='radians', encoding=encoding,
+                  sampling='fixed FPS; omitted samples retain original gaps in observation.source_time')
     dataset = None
     reports = []
+    total = 0
+    started = time.monotonic()
+    progress = args.output.parent / (args.output.name + '.progress.json') if args.output else None
+
+    def status(phase, **extra):
+        value = {'status': phase, 'completed_episodes': len(reports), 'total_episodes': len(sources),
+                 'frames_written': total, 'elapsed_s': round(time.monotonic() - started, 1), **extra}
+        if progress and not args.dry_run:
+            write_json(progress, value)
+        print(json.dumps(value, ensure_ascii=False), flush=True)
+
     try:
-        for episode_path in episode_paths:
-            streams, videos = read_episode(episode_path, args.camera_source)
-            spans = [items[0].timestamp for items in streams.values() if items]
-            tails = [items[-1].timestamp for items in streams.values() if items]
-            spans += [stamps[0] for stamps in (v.timestamps for v in videos.values()) if stamps]
-            tails += [stamps[-1] for stamps in (v.timestamps for v in videos.values()) if stamps]
-            start, end = max(spans), min(tails)
-            if end <= start:
-                raise ValueError(f"{episode_path.name}: streams have no overlapping interval")
-            skipped = {"camera1": 0, "camera2": 0, "state": 0, "arm_command": 0, "gripper_command": 0, "stereo_pair": 0}
-            for key in ("camera3", "camera4"):
-                if key in streams:
-                    skipped[key] = 0
-            frames = []
-            for timestamp in range(start, end + 1, period):
-                camera1 = camera_sample(streams["camera1"], videos.get("camera1"), timestamp, image_limit, image_size)
-                # 第二目以第一目实际取到的帧为锚点，避免两路各自对采样网格取最近邻时
-                # 因为固定的相位差落到相邻帧，凭空产生 33 ms 的左右错位。
-                anchor = camera1.timestamp if camera1 is not None else timestamp
-                camera2 = camera_sample(streams["camera2"], videos.get("camera2"), anchor, image_limit, image_size)
-                state = nearest(streams["state"], timestamp, state_limit)
-                arm = previous(streams["arm_command"], timestamp, command_limit)
-                gripper = previous(streams["gripper_command"], timestamp, command_limit)
-                # 左右目是两条独立 pipeline，没有硬件同步：各自 nearest 到的帧
-                # 可能差半帧以上，训练时会把不同时刻的画面当成一对。这里直接丢弃。
-                if (camera1 is not None and camera2 is not None
-                        and abs(camera1.timestamp - camera2.timestamp) > stereo_limit):
-                    skipped["stereo_pair"] += 1
-                    continue
-                values = {"camera1": camera1, "camera2": camera2, "state": state, "arm_command": arm, "gripper_command": gripper}
-                missing = [name for name, value in values.items() if value is None]
-                if missing:
-                    for name in missing:
-                        skipped[name] += 1
-                    continue
-                action = np.asarray([*arm.value, gripper.value], dtype=np.float32)
-                record = {"camera1": camera1.value, "camera2": camera2.value,
-                          "state": state.value, "action": action}
-                extra_ok = True
-                for key in ("camera3", "camera4"):
-                    if key not in streams:
-                        continue
-                    sample = nearest(streams[key], timestamp, image_limit)
-                    if sample is None:
-                        skipped[key] += 1
-                        extra_ok = False
-                        break
-                    image = cv2.imdecode(np.frombuffer(sample.value, dtype=np.uint8), cv2.IMREAD_COLOR)
-                    if image is None:
-                        skipped[key] += 1
-                        extra_ok = False
-                        break
-                    if image_size is not None:
-                        image = fit_resize(image, image_size)
-                    record[key] = image
-                if not extra_ok:
-                    continue
-                frames.append(record)
-            for video in videos.values():
-                video.close()
-            report = {"episode": episode_path.name, "duration_s": round((end - start) / 1e9, 3), "frames": len(frames), "skipped": skipped}
-            reports.append(report)
-            if not frames:
-                continue
-            camera_keys = tuple(key for key in ("camera1", "camera2", "camera3", "camera4") if key in frames[0])
-            if dataset is None and not args.dry_run:
-                assert args.output is not None
-                dataset = create_dataset(
-                    repo_id=args.repo_id, fps=args.fps, root=args.output,
-                    robot_type="so101_follower",
-                    features=features({key: frames[0][key].shape for key in camera_keys}),
-                    streaming_encoding=True)
+        with configured_encoders() if not args.dry_run else nullcontext():
+            if not args.dry_run:
+                require_encoder(encoding['encoder'])
+            if args.resume:
+                reports, total = load_checkpoint(args.output, sources, config)
+                if len(reports) == len(sources):
+                    status('complete')
+                    return
+                dataset = resume_dataset(repo_id=args.repo_id, root=args.output,
+                                         image_writer_threads=args.image_writer_threads,
+                                         streaming_encoding=False)
+                history = json.loads((args.output / 'meta/encoding_history.json').read_text())
+                history.append({'starting_episode': len(reports), **encoding})
+                write_json(args.output / 'meta/encoding_history.json', history)
+                write_json(args.output / 'meta/conversion_config.json', config)
+            for source in sources[len(reports):]:
+                print(f'Reading {source.name}', flush=True)
+                streams, videos = read_episode(source, args.camera_source, args.timestamp_source, args.decoder_threads)
+                report = {'episode': source.name, 'dataset_episode': len(reports), 'video_encoder': encoding['encoder']}
+                task = task_for_episode(source, args.task)
+                if not task and not args.dry_run:
+                    for video in videos.values():
+                        video.close(validate=False)
+                    raise ValueError(f'{source.name}: task missing; provide --task')
+                try:
+                    for record in episode_records(streams, videos, args, report):
+                        if not args.dry_run:
+                            if dataset is None:
+                                shapes = {key.rsplit('.', 1)[1]: value.shape for key, value in record.items()
+                                          if key.startswith('observation.images.')}
+                                spec = features(shapes)
+                                spec.update({
+                                    'observation.source_time': {'dtype': 'float64', 'shape': (1,), 'names': ['seconds_from_episode_start']},
+                                    'observation.stereo_skew': {'dtype': 'float32', 'shape': (1,), 'names': ['seconds']}})
+                                dataset = create_dataset(repo_id=args.repo_id, fps=args.fps, root=args.output,
+                                                         robot_type='so101_follower', features=spec,
+                                                         image_writer_threads=args.image_writer_threads,
+                                                         streaming_encoding=False)
+                                write_json(args.output / 'meta/conversion_config.json', config)
+                                write_json(args.output / 'meta/encoding_history.json', [{'starting_episode': 0, **encoding}])
+                                mapping = args.input / 'merge_sources.json'
+                                if mapping.exists():
+                                    shutil.copy2(mapping, args.output / 'meta/merge_sources.json')
+                            expected = {key for key, feature in dataset.features.items() if feature['dtype'] == 'video'}
+                            actual = {key for key in record if key.startswith('observation.images.')}
+                            if actual != expected or any(tuple(record[key].shape) != tuple(dataset.features[key]['shape']) for key in actual):
+                                raise ValueError(f'{source.name}: camera keys or dimensions changed')
+                            # Legacy LeRobot's thread writer otherwise has an unbounded queue.
+                            writer = getattr(dataset, 'image_writer', None)
+                            if writer is None and getattr(dataset, 'writer', None) is not None:
+                                writer = getattr(dataset.writer, 'image_writer', None)
+                            if writer is not None:
+                                writer.queue.maxsize = max(2, args.image_writer_threads * 2)
+                            dataset.add_frame({**record, 'task': task})
+                        total += 1
+                        if report['frames'] == 1 or report['frames'] % 60 == 0:
+                            status('running', episode=source.name, episode_frames=report['frames'])
+                    for video in videos.values():
+                        video.close()
+                finally:
+                    for video in videos.values():
+                        video.close(validate=False)
+                if not report['frames']:
+                    raise ValueError(f'{source.name}: no valid synchronized frames')
+                status('encoding', episode=source.name, episode_frames=report['frames'])
+                if dataset is not None:
+                    dataset.save_episode(parallel_encoding=True)
+                reports.append(report)
+                if not args.dry_run:
+                    write_json(args.output / 'meta/conversion_report.json', {'episodes': reports})
+                del streams, videos
+                gc.collect()
             if dataset is not None:
-                task = task_for_episode(episode_path, args.task)
-                for record in frames:
-                    frame = {"observation.state": record["state"], "action": record["action"], "task": task}
-                    for key in camera_keys:
-                        frame[f"observation.images.{key}"] = cv2.cvtColor(record[key], cv2.COLOR_BGR2RGB)
-                    dataset.add_frame(frame)
-                dataset.save_episode(parallel_encoding=True)
+                finalize_dataset(dataset)
+                dataset = None
+            status('complete')
+            print(json.dumps({'input': str(args.input), 'fps': args.fps, 'episodes': reports}, ensure_ascii=False, indent=2))
+    except BaseException as error:
+        status('interrupted' if isinstance(error, KeyboardInterrupt) else 'failed', error=repr(error))
+        # Retain committed episodes and diagnostics. Never delete a user's output
+        # directory because a later episode/encoder failed.
+        raise
+    finally:
         if dataset is not None:
             finalize_dataset(dataset)
-            dataset = None
-        print(json.dumps({"input": str(args.input), "output": str(args.output) if args.output else None, "fps": args.fps, "episodes": reports}, ensure_ascii=False, indent=2))
-    except Exception:
-        if dataset is not None:
-            try:
-                dataset.clear_episode_buffer(delete_images=True)
-                finalize_dataset(dataset)
-            except Exception:
-                pass
-        if args.output and args.output.exists() and not args.dry_run:
-            shutil.rmtree(args.output)
-        raise
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

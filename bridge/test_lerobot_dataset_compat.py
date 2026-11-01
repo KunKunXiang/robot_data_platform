@@ -65,6 +65,16 @@ class DatasetCompatibilityTests(unittest.TestCase):
             compat.finalize_dataset(dataset)
             self.assertTrue(dataset.stopped)
 
+    def test_legacy_finalize_also_stops_image_writer(self):
+        class DatasetWithFinalize(OldDataset):
+            def finalize(self):
+                self.finalized = True
+
+        dataset = DatasetWithFinalize("local/demo", Path("unused"))
+        compat.finalize_dataset(dataset)
+        self.assertTrue(dataset.stopped)
+        self.assertTrue(dataset.finalized)
+
     def test_new_dataset_streaming_create_resume_and_finalize(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
             compat, "LeRobotDataset", NewDataset

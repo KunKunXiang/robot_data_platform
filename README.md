@@ -276,92 +276,39 @@ ROSBAG_PLUGIN_PREFIX=/path/to/ros/plugin/prefix ./start_data_platform.sh
 该前缀应包含 `share/ament_index/` 和 `lib/`。启动脚本会设置 `AMENT_PREFIX_PATH` 与 `LD_LIBRARY_PATH`，使 ROS 能找到插件及其动态库。遇到 `Could not load/open plugin with storage id 'mcap'`，检查的是本机插件和启动环境，不应直接认定源 bag 损坏。修改环境后需重启数据服务，再重新打开预览。
 
 
-## ROS bag 转 LeRobot ACT 数据集
+## ROS bag 转 LeRobot 数据集（ACT / π0.5）
 
-历史 ROS bag 数据集中的每个 `episode_0000/` 目录都是一个 MCAP bag。可用
-`tools/rosbag_to_act/rosbag_to_lerobot.py`（随仓库发布，训练主机检出后即可使用）
-将其转换为可供 ACT 训练使用的 LeRobot v3 数据集。转换只读取输入目录，不会修改原始 bag。
+正式入口为 `tools/rosbag_to_act/rosbag_to_lerobot.py`，默认 **1280×720、30 FPS、
+四路 RGB（camera3/4 可选）、无 depth**。原始 bag 保持只读，输出 LeRobot v3。
+图像和关节状态用 `header.stamp` 对齐，动作使用采样时刻之前最新的控制器命令；
+状态和动作均为关节 `1..6` 的弧度。H.264 从首个完整关键帧开始解码，逐帧写入避免整轮图像占满内存。
 
-转换字段如下：
-
-| LeRobot 字段 | ROS topic | 对齐方式 |
-| --- | --- | --- |
-| `observation.images.camera1` | `/camera1/image_h264`（优先）或 `/camera1/image_raw` | 与固定时间网格最近的图像 |
-| `observation.images.camera2` | `/camera2/image_h264`（优先）或 `/camera2/image_raw` | 与固定时间网格最近的图像 |
-| `observation.state` | `/joint_states` | 重排为关节 `1..6` 后的最近实际反馈 |
-| `action` | 两个 position controller command topic | 不晚于该网格时刻的最新目标位置 |
-
-`action` 必须来自控制器命令，不能以 `/joint_states` 代替；后者是存在滞后的实际反馈。
-
-先做只读预检。相机源是 30 FPS，默认采样率与之对齐；数据量需要压缩时再降到 15 FPS：
+在能导入 ROS2 和 LeRobot 的 Python 环境运行：
 
 ```bash
-cd ~/so101_hardware_cpp
-source /opt/ros/humble/setup.bash
-/home/nvidia/miniconda3/envs/lerobot/bin/python3 \
-  robot_data_platform/tools/rosbag_to_act/rosbag_to_lerobot.py \
-  /home/nvidia/lerobot_datasets/so101_dataset --dry-run
+cd robot_data_platform
+export LEROBOT_PYTHON="$HOME/miniconda3/envs/lerobot/bin/python"
+# 插件不在标准 ROS 安装中时：
+# export ROSBAG_PLUGIN_PREFIX=/path/to/local_ros/opt/ros/humble
+
+# 只读预检，不创建数据集。
+./scripts/convert_rosbag.sh "$HOME/robot_datasets/PickBreadMerged" --dry-run
+
+# 新建输出；不加 --gpu-encode 时使用 CPU 编码。
+./scripts/convert_rosbag.sh "$HOME/robot_datasets/PickBreadMerged" \
+  --output "$HOME/lerobot_datasets/PickBread_rgb_v3" \
+  --repo-id local/PickBread_rgb_v3 --gpu-encode \
+  --task 'Put all the bread on the table into the plate.'
 ```
 
-检查每个 episode 的 `frames` 是否接近 `duration_s * 8`。`skipped` 表示该采样时刻缺少
-足够接近的相机、状态或历史命令；不要填零，应在正式转换时排除异常 episode。
+`--gpu-encode` 使用四路并行 NVIDIA NVENC，CPU 继续解码、缩放、PNG 写入和统计。
+编码后核对帧数、尺寸和帧率再删除临时 PNG。支持 `--resume` 保留已存轮次续跑，
+可在续跑时切换 CPU/GPU；输出目录已有数据时默认拒绝覆盖，失败也不会删除整个输出。
+线程数、小样验证、源时间缺口、兼容版本和恢复条件见 [ROS bag → LeRobot 转换说明](docs/ROSBAG_TO_ACT.md)。
 
-正式转换会创建一个新的输出目录，输出目录必须不存在：
-
-```bash
-cd ~/so101_hardware_cpp
-source /opt/ros/humble/setup.bash
-/home/nvidia/miniconda3/envs/lerobot/bin/python3 \
-  robot_data_platform/tools/rosbag_to_act/rosbag_to_lerobot.py \
-  /home/nvidia/lerobot_datasets/so101_dataset \
-  --output /home/nvidia/lerobot_datasets/so101_act_v1 \
-  --repo-id local/so101_act_v1
-```
-
-若预检发现异常段，只转换指定 episode：
-
-```bash
-/home/nvidia/miniconda3/envs/lerobot/bin/python3 \
-  robot_data_platform/tools/rosbag_to_act/rosbag_to_lerobot.py \
-  /home/nvidia/lerobot_datasets/so101_dataset \
-  --output /home/nvidia/lerobot_datasets/so101_act_clean_v1 \
-  --repo-id local/so101_act_clean_v1 \
-  --episodes 0 1 3 4
-```
-
-可用参数包括 `--fps`（1 到 30，默认 30）、`--task`（缺少 episode 任务时的备用任务名）和
-`--max-image-skew-ms`（默认 20）、`--max-state-skew-ms`（默认 20）、`--max-command-age-ms`、
-`--max-stereo-skew-ms`（左右目配对允许的最大时间差，默认 20）。
-
-录制后可用 `tools/sync_check.py` 检查时间戳质量：
-
-```bash
-python3 robot_data_platform/tools/sync_check.py <bag 目录>
-```
-
-它会给出图像到最近 `/joint_states` 的偏移分布、左右目配对 skew 和按帧序号对齐的常值偏移。
-
-LeRobot v3 将数据按分块保存，而不是每个 episode 一个目录。一个较小的数据集通常只会有
-一个 Parquet 文件和每路相机一个 MP4；`meta/episodes/` 中的索引会将它们切分为各个 episode：
-
-```text
-so101_act_v1/
-  meta/info.json
-  meta/episodes/*.parquet
-  data/chunk-000/file-000.parquet
-  videos/observation.images.camera1/chunk-000/file-000.mp4
-  videos/observation.images.camera2/chunk-000/file-000.mp4
-```
-
-转换后运行质量扫描，并在“数据管理”中回放双路视频，确认任务完成、画面清晰且没有碰撞、复位或示教中断：
-
-```bash
-/home/nvidia/miniconda3/envs/lerobot/bin/python3 \
-  robot_data_platform/bridge/dataset_catalog.py quality \
-  --root /home/nvidia/lerobot_datasets --dataset so101_act_v1
-```
-
-扫描中的 `error` 必须排除；`warning` 应人工复核。训练与部署必须保持关节顺序 `[1, 2, 3, 4, 5, 6]`、弧度单位、两台相机位置和图像预处理一致。更多转换语义见 [ROS bag 到 ACT](docs/ROSBAG_TO_ACT.md)。
+进度在输出旁的 `<数据集名>.progress.json`；每轮报告和编码历史在输出的 `meta/` 中。
+预检 `frames` 应接近 `duration_s * fps`，缺失帧和启动 GOP 会缩短可用区间。
+训练前检查 `max_source_gap_s`，回放确认示教完整，并保持训练与推理的图像预处理一致。
 
 ## 数据管理
 

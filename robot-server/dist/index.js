@@ -40,6 +40,9 @@ const LOCAL_ROS_BRIDGE = path_1.default.resolve(__dirname, "../../../ros2_ws/ins
 const ROS_BRIDGE_COMMAND = process.env.ROS_BRIDGE_COMMAND || (fs_1.default.existsSync(LOCAL_ROS_BRIDGE) ? LOCAL_ROS_BRIDGE : "ros2");
 const ROS_BRIDGE_ARGS = (process.env.ROS_BRIDGE_ARGS ?? (ROS_BRIDGE_COMMAND === "ros2" ? "run robot_web_ros_bridge web_ros_bridge" : "")).split(/\s+/).filter(Boolean);
 const WEB_MANUAL_SLEW_SCALE = 4.0;
+// 控制桥指令超时放宽到 1.0s（前端静止心跳 200ms + 串口丢包恢复约 170ms）：
+// 原 0.3s 余量仅 100ms，系统过载或浏览器短暂断线就会误断扭矩。
+const WEB_CONTROL_COMMAND_TIMEOUT = 1.0;
 const FOLLOWER_CALIBRATION_FILE = process.env.ROS_CALIB_FILE || path_1.default.join(ROBOT_DRIVER_CALIBRATION_ROOT, "follower", "R12253102.json");
 const FOLLOWER_SERIAL_PORT = process.env.ROS_FOLLOWER_PORT || "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5A7A059427-if00";
 const FRONTEND_DIST = path_1.default.join(__dirname, "../../frontend/dist");
@@ -103,11 +106,12 @@ const BAG_CAMERA_TOPICS = new Set([
     "/camera1/preview/compressed", "/camera2/preview/compressed",
     "/camera3/image_raw/compressed", "/camera4/image_raw/compressed",
     "/camera1/image_h264", "/camera2/image_h264",
+    "/camera3/image_h264", "/camera4/image_h264",
     "/camera1/preview/compressed", "/camera2/preview/compressed",
 ]);
 // 录制默认走 4K H264：raw 720p 双路 165 MB/s 会掉到 23~25 Hz，H264 8 MB/s 实测满 30 Hz。
 const BAG_CAMERA_RECORD_TOPICS = (process.env.BAG_CAMERA_RECORD_TOPICS
-    || "/camera1/image_h264,/camera2/image_h264,/camera3/image_raw/compressed,/camera4/image_raw/compressed").split(",").map((topic) => topic.trim()).filter(Boolean);
+    || "/camera1/image_h264,/camera2/image_h264,/camera3/image_h264,/camera4/image_h264").split(",").map((topic) => topic.trim()).filter(Boolean);
 const BAG_RECORD_TOPICS = [...new Set([
         ...configuredBagTopics.filter((topic) => !BAG_CAMERA_TOPICS.has(topic)),
         ...BAG_CAMERA_RECORD_TOPICS,
@@ -182,6 +186,8 @@ function recordMotion(audit) {
     if (!audit.active) {
         audit.active = true;
         audit.startedAt = now;
+        audit.stopReason = "用户主动停止";
+        activeMotionAudit = audit;
         persistAuditLog(`机械臂开始运动；用户=${audit.user}；IP=${audit.ip}；通道=${audit.channel}`);
     }
     if (audit.timer)
@@ -192,7 +198,9 @@ function recordMotion(audit) {
             return;
         audit.active = false;
         const durationSeconds = Math.max(0.1, (audit.lastActionAt - audit.startedAt) / 1000);
-        persistAuditLog(`机械臂停止运动；用户=${audit.user}；IP=${audit.ip}；通道=${audit.channel}；持续=${durationSeconds.toFixed(1)}秒`);
+        persistAuditLog(`机械臂停止运动；用户=${audit.user}；IP=${audit.ip}；通道=${audit.channel}；持续=${durationSeconds.toFixed(1)}秒；停止原因=${audit.stopReason ?? "用户主动停止"}`);
+        if (activeMotionAudit === audit)
+            activeMotionAudit = null;
     }, 1000);
     audit.timer.unref();
 }
@@ -204,8 +212,12 @@ function finishMotionAudit(audit) {
         return;
     audit.active = false;
     const durationSeconds = Math.max(0.1, (audit.lastActionAt - audit.startedAt) / 1000);
-    persistAuditLog(`机械臂停止运动；用户=${audit.user}；IP=${audit.ip}；通道=${audit.channel}；持续=${durationSeconds.toFixed(1)}秒`);
+    persistAuditLog(`机械臂停止运动；用户=${audit.user}；IP=${audit.ip}；通道=${audit.channel}；持续=${durationSeconds.toFixed(1)}秒；停止原因=${audit.stopReason ?? "用户主动停止"}`);
+    if (activeMotionAudit === audit)
+        activeMotionAudit = null;
 }
+// 当前正在运动的会话，供 stopTeleop() 标记停止原因（区分主动停止/超时/急停）。
+let activeMotionAudit = null;
 function persistControlLatency(metrics) {
     queueJsonlLog(CONTROL_LATENCY_LOG_ROOT, `${RUNTIME_LOG_SESSION_ID}.jsonl`, {
         timestamp: new Date().toISOString(),
@@ -445,7 +457,9 @@ const clients = new Set();
 const controlClientUsers = new Map();
 const streamClients = new Map();
 let controlDisconnectTimer = null;
-function stopTeleop() {
+function stopTeleop(reason = "用户主动停止") {
+    if (activeMotionAudit)
+        activeMotionAudit.stopReason = reason;
     if (!bridge || !bridge.isRunning())
         return false;
     stopPlayback();
@@ -4187,8 +4201,9 @@ app.post("/api/start", async (req, res) => {
     const controlBridgeArgs = [
         ...ROS_BRIDGE_ARGS,
         "--ros-args", "-p", `manual_slew_scale:=${manualSlewScale.toFixed(1)}`,
+        "-p", `command_timeout:=${WEB_CONTROL_COMMAND_TIMEOUT.toFixed(1)}`,
     ];
-    console.log(`[Server] 启动 ROS2 控制桥 (${commandSource}, slew=${manualSlewScale}x): ${ROS_BRIDGE_COMMAND} ${controlBridgeArgs.join(" ")}`);
+    console.log(`[Server] 启动 ROS2 控制桥 (${commandSource}, slew=${manualSlewScale}x, timeout=${WEB_CONTROL_COMMAND_TIMEOUT.toFixed(1)}s): ${ROS_BRIDGE_COMMAND} ${controlBridgeArgs.join(" ")}`);
     if (telemetryBridge?.isRunning())
         telemetryBridge.stop();
     telemetryBridge = null;
@@ -4218,7 +4233,7 @@ app.post("/api/start", async (req, res) => {
                 // 让前端回到停止态，而不是继续显示"控制中"。
                 console.warn("[Server] 控制指令超时，结束本次控制会话");
                 broadcastControl({ type: "control_timeout", timeout_s: msg.timeout_s });
-                stopTeleop();
+                stopTeleop("bridge指令超时");
                 break;
             case "capture_sample":
                 break;
@@ -4291,7 +4306,7 @@ function releaseDriverTorque(engage = true) {
     });
 }
 app.post("/api/emergency-release", async (_req, res) => {
-    stopTeleop();
+    stopTeleop("用户急停释力");
     if (!USE_ROS2_CONTROL) {
         try {
             await releaseDriverTorque();

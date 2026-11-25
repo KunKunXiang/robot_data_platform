@@ -44,6 +44,18 @@ function decodeSignedMagnitude(value: number, signBit: number): number {
   return value & sign ? -(value & (sign - 1)) : value;
 }
 
+// 页面最小化或被遮挡后，Chrome/Edge 会把 setTimeout 限流到约 1 秒，而 Leader
+// 单轮采样只有 150 ms 窗口。超时会被判成串口故障并触发急停释力，看起来就是
+// “控制断开”。MessageChannel 的任务不受定时器限流影响，用它维持采样节奏。
+const backgroundTasks: Array<() => void> = [];
+const backgroundChannel = new MessageChannel();
+backgroundChannel.port1.onmessage = () => { backgroundTasks.shift()?.(); };
+
+function scheduleBackground(task: () => void): void {
+  backgroundTasks.push(task);
+  backgroundChannel.port2.postMessage(0);
+}
+
 export function useLeaderSerial(
   send: (message: object) => void,
   log: (message: string) => void,
@@ -63,7 +75,20 @@ export function useLeaderSerial(
   let lastSentAt = 0;
   let detachDisconnectListener: (() => void) | null = null;
 
-  const delay = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+  function delay(ms: number): Promise<void> {
+    if (document.visibilityState === "visible") {
+      return new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+    }
+    // 后台标签下按实际时长自旋等待，避免 3 ms / 10 ms 的串口等待被拉长到 1 秒。
+    return new Promise<void>((resolve) => {
+      const deadline = performance.now() + ms;
+      const step = () => {
+        if (performance.now() >= deadline) resolve();
+        else scheduleBackground(step);
+      };
+      scheduleBackground(step);
+    });
+  }
 
   async function readLoop() {
     try {
@@ -267,13 +292,14 @@ export function useLeaderSerial(
         const message = cause instanceof Error ? cause.message : String(cause);
         if (!readFailure && message.includes("SYNC_READ")) {
           consecutivePollFailures += 1;
-          error.value = `${message}；正在自动恢复 (${consecutivePollFailures}/5)`;
+          error.value = `${message}；正在自动恢复 (${consecutivePollFailures}/8)`;
           if (consecutivePollFailures === 1) log(`Leader 串口瞬时丢包: ${error.value}`);
           // 丢弃不完整的一轮动作；机器人端超时后保持当前位置，下一轮重新读取全部关节。
           buffer = [];
           if (consecutivePollFailures < 8) {
             const recoveryDelay = Math.min(250, 50 * 2 ** Math.min(consecutivePollFailures - 1, 2));
-            window.setTimeout(poll, recoveryDelay);
+            // 用后台安全的 delay()，页面失焦时不会被定时器限流到 ~1s。
+            void delay(recoveryDelay).then(() => poll());
             return;
           }
         } else {
@@ -287,7 +313,8 @@ export function useLeaderSerial(
       // Keep the requested start-to-start cadence. Waiting a full interval after
       // the serial round trip made a nominal 60 FPS loop run much slower.
       const remaining = Math.max(0, interval - (performance.now() - pollStartedAt));
-      window.setTimeout(poll, remaining);
+      if (document.visibilityState === "visible") window.setTimeout(poll, remaining);
+      else scheduleBackground(poll);
     };
     void poll();
   }

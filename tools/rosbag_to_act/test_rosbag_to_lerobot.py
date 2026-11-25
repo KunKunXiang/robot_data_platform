@@ -32,7 +32,7 @@ def stamp(message, value):
     return message
 
 
-def fixture(path, h264=True):
+def fixture(path, h264=True, usb_h264=False):
     writer = rosbag2_py.SequentialWriter()
     writer.open(rosbag2_py.StorageOptions(uri=str(path), storage_id='mcap'),
                 rosbag2_py.ConverterOptions('cdr', 'cdr'))
@@ -44,6 +44,8 @@ def fixture(path, h264=True):
                    '/joint_states': 'sensor_msgs/msg/JointState',
                    '/arm_position_controller/commands': 'std_msgs/msg/Float64MultiArray',
                    '/gripper_position_controller/commands': 'std_msgs/msg/Float64MultiArray'})
+    if usb_h264:
+        topics.update({f'/camera{i}/image_h264': 'sensor_msgs/msg/CompressedImage' for i in (3, 4)})
     for topic, kind in topics.items():
         writer.create_topic(rosbag2_py.TopicMetadata(name=topic, type=kind, serialization_format='cdr'))
     codec = av.CodecContext.create('libx264', 'w')
@@ -73,10 +75,37 @@ def fixture(path, h264=True):
         message = stamp(CompressedImage(format='jpeg', data=cv2.imencode('.jpg', image)[1].tobytes()), t)
         for camera in (3, 4):
             writer.write(f'/camera{camera}/image_raw/compressed', serialize_message(message), t + 500_000)
+            if usb_h264 and i > 0:
+                encoded = stamp(CompressedImage(format='h264', data=packet), t)
+                writer.write(f'/camera{camera}/image_h264', serialize_message(encoded), t + 55_000_000)
     del writer
 
 
 class ConverterTests(unittest.TestCase):
+    def test_four_h264_cameras_preserve_frames_and_skip_only_initial_gop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'source'; root.mkdir()
+            bag = root / 'episode_0000'
+            fixture(bag, usb_h264=True)
+            streams, videos = converter.read_episode(bag, decoder_threads=1)
+            try:
+                self.assertEqual(set(videos), {'camera1', 'camera2', 'camera3', 'camera4'})
+                self.assertEqual(streams['camera3'], [])  # Prefer H264 to duplicate JPEG.
+                self.assertEqual(streams['camera4'], [])
+                args = converter.parse_args([str(root), '--dry-run', '--image-width', '0', '--image-height', '0'])
+                report = {}
+                records = list(converter.episode_records(streams, videos, args, report))
+                self.assertTrue(records)
+                for record in records:
+                    for camera in range(1, 5):
+                        self.assertEqual(record[f'observation.images.camera{camera}'].shape, (72, 128, 3))
+                self.assertEqual(report['dropped_initial_h264_frames'], {f'camera{i}': 2 for i in range(1, 5)})
+                for video in videos.values():
+                    video.close()
+            finally:
+                for video in videos.values():
+                    video.close(validate=False)
+
     def test_source_clock_and_causal_command_selection(self):
         message = stamp(JointState(), EPOCH)
         self.assertEqual(converter.message_timestamp(message, EPOCH + 55_000_000, 'header'), EPOCH)
@@ -90,7 +119,7 @@ class ConverterTests(unittest.TestCase):
     def test_cpu_conversion_resume_and_safe_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'source'; root.mkdir()
-            fixture(root / 'episode_0000')
+            fixture(root / 'episode_0000', usb_h264=True)
             fixture(root / 'episode_0001')
             output = Path(tmp) / 'converted'
             base = [str(root), '--output', str(output), '--repo-id', 'local/test-rgb',
@@ -109,7 +138,8 @@ class ConverterTests(unittest.TestCase):
             np.testing.assert_allclose(rows[0]['observation.state'], [1.03, 2.03, 3.03, 4.03, 5.03, 6.03])
             self.assertEqual(rows[0]['action'][:5], [13.] * 5)
             report = json.loads((output / 'meta/conversion_report.json').read_text())['episodes']
-            self.assertEqual(report[0]['dropped_initial_h264_frames'], {'camera1': 2, 'camera2': 2})
+            self.assertEqual(report[0]['dropped_initial_h264_frames'], {f'camera{i}': 2 for i in range(1, 5)})
+            self.assertEqual(report[1]['dropped_initial_h264_frames'], {'camera1': 2, 'camera2': 2})
             self.assertLessEqual(report[0]['max_stereo_skew_ms'], 5.01)
             for key in (f'observation.images.camera{i}' for i in (1, 2, 3, 4)):
                 decoded = 0

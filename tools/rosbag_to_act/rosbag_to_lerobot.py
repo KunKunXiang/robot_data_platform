@@ -41,7 +41,7 @@ CAMERA1_TOPIC = "/camera1/image_raw"
 CAMERA2_TOPIC = "/camera2/image_raw"
 # 4K H264 录制：raw 720p 双路 165 MB/s 会掉帧，H264 双路约 8 MB/s 满 30 Hz。
 H264_CAMERA_TOPICS = ("/camera1/image_h264", "/camera2/image_h264")
-# USB 备用视角：相机直接输出 MJPG，按 JPEG 存储，转换时再解码。
+# Legacy USB JPEG recordings remain readable alongside native H264 recordings.
 EXTRA_CAMERA_TOPICS = {
     "/camera3/image_raw/compressed": "camera3",
     "/camera4/image_raw/compressed": "camera4",
@@ -201,20 +201,25 @@ def read_episode(path: Path, camera_source: str = "auto",
     data: dict[str, Any] = {"camera1": [], "camera2": [], "state": [], "arm_command": [], "gripper_command": []}
     optional = {topic: key for topic, key in EXTRA_CAMERA_TOPICS.items()
                 if topic_types.get(topic) == "sensor_msgs/msg/CompressedImage"}
-    for key in optional.values():
+    h264_topics = {cameras[0]: "camera1", cameras[1]: "camera2"} if camera_source == "h264" else {}
+    for camera in ("camera3", "camera4"):
+        topic = f"/{camera}/image_h264"
+        if topic_types.get(topic) == "sensor_msgs/msg/CompressedImage":
+            h264_topics[topic] = camera
+            optional = {name: key for name, key in optional.items() if key != camera}
+    for key in list(optional.values()) + list(h264_topics.values()):
         data[key] = []
-    h264_payloads: dict[str, list[bytes]] = {cameras[0]: [], cameras[1]: []}
+    h264_payloads: dict[str, list[bytes]] = {topic: [] for topic in h264_topics}
     while reader.has_next():
         topic, raw, timestamp = reader.read_next()
-        if topic == cameras[0] or topic == cameras[1]:
+        if topic in h264_topics:
+            message = deserialize_message(raw, CompressedImage)
+            data[h264_topics[topic]].append(message_timestamp(message, timestamp, timestamp_source))
+            h264_payloads[topic].append(bytes(message.data))
+        elif topic == cameras[0] or topic == cameras[1]:
             key = "camera1" if topic == cameras[0] else "camera2"
-            if camera_source == "h264":
-                message = deserialize_message(raw, CompressedImage)
-                data[key].append(message_timestamp(message, timestamp, timestamp_source))
-                h264_payloads[topic].append(bytes(message.data))
-            else:
-                message = deserialize_message(raw, Image)
-                data[key].append(Timed(message_timestamp(message, timestamp, timestamp_source), image_from_message(message)))
+            message = deserialize_message(raw, Image)
+            data[key].append(Timed(message_timestamp(message, timestamp, timestamp_source), image_from_message(message)))
         elif topic in optional:
             message = deserialize_message(raw, CompressedImage)
             data[optional[topic]].append(
@@ -237,19 +242,17 @@ def read_episode(path: Path, camera_source: str = "auto",
     for key, samples in data.items():
         if not samples:
             raise ValueError(f"Required stream is empty: {key}")
-        if not (camera_source == "h264" and key in ("camera1", "camera2")):
+        if key not in h264_topics.values():
             samples.sort(key=lambda item: item.timestamp)
     videos: dict[str, "H264Frames"] = {}
-    if camera_source == "h264":
-        for key, topic in (("camera1", cameras[0]), ("camera2", cameras[1])):
-            try:
-                videos[key] = H264Frames(data[key], h264_payloads[topic], decoder_threads)
-            except BaseException:
-                for video in videos.values():
-                    video.close(validate=False)
-                raise
-        data["camera1"] = []
-        data["camera2"] = []
+    for topic, key in h264_topics.items():
+        try:
+            videos[key] = H264Frames(data[key], h264_payloads[topic], decoder_threads)
+        except BaseException:
+            for video in videos.values():
+                video.close(validate=False)
+            raise
+        data[key] = []
     return data, videos
 
 
@@ -340,6 +343,9 @@ def episode_records(streams, videos, args, report):
             causal = key in ('arm_command', 'gripper_command')
             limit = args.command_limit_ns if causal else (args.state_limit_ns if key == 'state' else args.image_limit_ns)
             values[key] = select_sample(streams[key], stamps[key], timestamp, limit, causal)
+        for key in ("camera3", "camera4"):
+            if key in videos:
+                values[key] = camera_sample([], videos[key], timestamp, args.image_limit_ns, image_size)
         missing = [key for key, value in values.items() if value is None]
         if missing:
             for key in missing:
@@ -356,6 +362,9 @@ def episode_records(streams, videos, args, report):
         images = {'camera1': c1.value, 'camera2': c2.value}
         for key in ('camera3', 'camera4'):
             if key not in values:
+                continue
+            if key in videos:
+                images[key] = values[key].value
                 continue
             image = cv2.imdecode(np.frombuffer(values[key].value, np.uint8), cv2.IMREAD_COLOR)
             if image is None:

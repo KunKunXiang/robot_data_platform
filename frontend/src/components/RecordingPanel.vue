@@ -96,8 +96,8 @@ const DEFAULT_RECORD_TOPICS = [
   "/gripper_position_controller/commands",
   "/camera1/image_h264",
   "/camera2/image_h264",
-  "/camera3/image_raw/compressed",
-  "/camera4/image_raw/compressed",
+  "/camera3/image_h264",
+  "/camera4/image_h264",
   // 双目相机内参由 camera_tools 发布，回放/转换时用于去畸变，默认一起录制。
   "/left/camera_info",
   "/right/camera_info",
@@ -153,6 +153,24 @@ const topicGroups = computed(() => {
 });
 
 let lastTopicDiscovery = 0;
+async function loadRecordingDefaults() {
+  const initialSelection = selectedTopics.value.join("\n");
+  try {
+    const response = await fetch("/api/cameras");
+    const data = await response.json();
+    const cameras = data.capture?.recordingTopics;
+    if (response.ok && Array.isArray(cameras) && cameras.length > 0
+      && cameras.every((topic: unknown) => typeof topic === "string" && topic.startsWith("/"))
+      && !props.busy && !active.value && selectedTopics.value.join("\n") === initialSelection) {
+      selectedTopics.value = [...new Set([
+        ...DEFAULT_RECORD_TOPICS.filter((topic) => !/^\/camera\d+\/image/.test(topic)),
+        ...cameras as string[],
+      ])];
+    }
+  } catch { /* Keep the H264 defaults if camera configuration is unavailable. */ }
+  await refreshTopics();
+}
+
 async function refreshTopics() {
   if (topicsLoading.value) return;
   topicsLoading.value = true;
@@ -207,7 +225,7 @@ let rateTimer: ReturnType<typeof setInterval> | null = null;
 onMounted(() => {
   tickTimer = setInterval(() => { now.value = Date.now(); }, 1000);
   window.addEventListener("keydown", onEpisodeKey);
-  void refreshTopics();
+  void loadRecordingDefaults();
   // One poll at a time; the backend samples continuously without restarting ROS.
   rateTimer = setInterval(() => {
     if (props.busy || active.value || topicsLoading.value) return;

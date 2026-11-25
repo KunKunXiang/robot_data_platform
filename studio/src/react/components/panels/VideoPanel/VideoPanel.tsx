@@ -25,7 +25,8 @@ interface VideoPanelProps {
  */
 const VideoPanelContent: React.FC<VideoPanelProps> = ({ params }) => {
   const { t } = useTranslation();
-  const { info, dataLoader, subscribeFrameIndex, subscribePlaybackState } = useLeRobotData();
+  const { info, dataLoader, subscribeFrameIndex, subscribePlaybackState, syncFrameIndex } =
+    useLeRobotData();
   const { selectedEpisodeIndex } = useLeRobotSelection();
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -338,9 +339,15 @@ const VideoPanelContent: React.FC<VideoPanelProps> = ({ params }) => {
 
       if (playbackStateRef.current.isPlaying) {
         if (video.paused) void video.play().catch(() => undefined);
-        // 帧号与视频时间都由墙钟驱动，正常情况下偏差在一帧以内；
-        // 只有换段、循环或明显掉队时才 seek 一次。
-        seekToFrame(frameIndex, 0.25);
+        const fps = info?.fps ?? 30;
+        const targetTime = Math.max(range.start, Math.min(range.start + frameIndex / fps, range.end));
+        const drift = video.currentTime - targetTime;
+        if (drift > 0.25) {
+          // 视频比帧号快（rAF 掉帧/卡顿）：让帧号追上视频，绝不把画面倒回去重放。
+          syncFrameIndex(Math.round((video.currentTime - range.start) * fps));
+        } else if (drift < -0.25) {
+          video.currentTime = targetTime;
+        }
         return;
       }
 

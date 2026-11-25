@@ -21,13 +21,13 @@ from rosbag_studio_preview import build, colorize_depth, raw_image, frames, read
 EPOCH = 1_700_000_000_000_000_000
 
 
-def fixture(directory, storage='mcap', images=True):
+def fixture(directory, storage='mcap', images=True, usb_h264=False):
     writer = rosbag2_py.SequentialWriter()
     writer.open(rosbag2_py.StorageOptions(uri=str(directory), storage_id=storage), rosbag2_py.ConverterOptions('cdr', 'cdr'))
     types = {'/joint_states': 'sensor_msgs/msg/JointState', '/arm_position_controller/commands': 'std_msgs/msg/Float64MultiArray', '/gripper_position_controller/commands': 'std_msgs/msg/Float64MultiArray'}
     if images:
         types.update({'/camera1/image_raw': 'sensor_msgs/msg/Image', '/camera2/image_h264': 'sensor_msgs/msg/CompressedImage',
-                      '/camera3/image_raw/compressed': 'sensor_msgs/msg/CompressedImage', '/camera4/depth/image_raw': 'sensor_msgs/msg/Image'})
+                      ('/camera3/image_h264' if usb_h264 else '/camera3/image_raw/compressed'): 'sensor_msgs/msg/CompressedImage', '/camera4/depth/image_raw': 'sensor_msgs/msg/Image'})
     for topic, kind in types.items():
         writer.create_topic(rosbag2_py.TopicMetadata(name=topic, type=kind, serialization_format='cdr'))
     codec = av.CodecContext.create('libx264', 'w')
@@ -50,8 +50,11 @@ def fixture(directory, storage='mcap', images=True):
             for packet in codec.encode(av.VideoFrame.from_ndarray(image, format='rgb24')):
                 msg = CompressedImage(format='h264', data=bytes(packet))
                 writer.write('/camera2/image_h264', serialize_message(msg), stamp)
+                if usb_h264:
+                    writer.write('/camera3/image_h264', serialize_message(msg), stamp)
             encoded = cv2.imencode('.jpg', image)[1].tobytes()
-            writer.write('/camera3/image_raw/compressed', serialize_message(CompressedImage(format='jpeg', data=encoded)), stamp)
+            if not usb_h264:
+                writer.write('/camera3/image_raw/compressed', serialize_message(CompressedImage(format='jpeg', data=encoded)), stamp)
             depth = np.full((24, 32), 1000 * i, dtype='<u2')
             msg = Image(height=24, width=32, encoding='16UC1', step=64, data=depth.tobytes())
             writer.write('/camera4/depth/image_raw', serialize_message(msg), stamp)
@@ -63,6 +66,20 @@ def hashes(root):
 
 
 class PreviewTests(unittest.TestCase):
+    def test_jpeg_and_h264_usb_episodes_can_share_a_dataset(self):
+        for h264_first in (False, True):
+            with self.subTest(h264_first=h264_first), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder) / 'dataset'; root.mkdir()
+                fixture(root / 'episode_0000', usb_h264=h264_first)
+                fixture(root / 'episode_0001', usb_h264=not h264_first)
+                output = Path(folder) / 'view'
+                build(root, output, 5)
+                info = json.loads((output / 'meta/info.json').read_text())
+                self.assertEqual(info['total_episodes'], 2)
+                self.assertEqual(info['total_videos'], 8)
+                preview = json.loads((output / 'meta/rosbag_preview.json').read_text())
+                self.assertFalse(any(issue['level'] == 'error' for issue in preview['issues']))
+
     def test_parallel_preview_preserves_frames_and_timestamps(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'dataset'
@@ -283,6 +300,38 @@ class PreviewTests(unittest.TestCase):
                 [float(frame.pts * frame.time_base) for frame in decoded],
                 np.array([0, 30, 70, 120, 150]) / 1e3, atol=1e-7)
             self.assertTrue(any('顺序倒置' in warning for warning in warnings))
+
+    def test_h264_frames_before_episode_start_do_not_abort(self):
+        # 订阅匹配瞬间发布端会回灌匹配前采集的缓冲帧，它们的 header 早于 Episode
+        # 起点；预览不能因此放弃整段，时间戳必须仍严格递增。
+        with tempfile.TemporaryDirectory() as folder:
+            original = Path(folder) / 'original'
+            fixture(original)
+            bag = Path(folder) / 'early'
+            writer = rosbag2_py.SequentialWriter()
+            writer.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id='mcap'), rosbag2_py.ConverterOptions('cdr', 'cdr'))
+            writer.create_topic(rosbag2_py.TopicMetadata(name='/camera2/image_h264', type='sensor_msgs/msg/CompressedImage', serialization_format='cdr'))
+            source = reader_for(original, ['/camera2/image_h264'])
+            i = 0
+            while source.has_next():
+                _, raw, _ = source.read_next()
+                message = deserialize_message(raw, CompressedImage)
+                capture = EPOCH - 400_000_000 + i * 33_000_000  # 全部早于 Episode 起点
+                message.header.stamp.sec = capture // 1_000_000_000
+                message.header.stamp.nanosec = capture % 1_000_000_000
+                writer.write('/camera2/image_h264', serialize_message(message), EPOCH + i * 20_000_000)
+                i += 1
+            del writer
+            output = Path(folder) / 'early.mp4'
+            warnings = []
+            remux_h264(bag, '/camera2/image_h264', output, EPOCH, None, warnings)
+            self.assertEqual(warnings, [])
+            with av.open(str(output)) as container:
+                stamps = [float(frame.pts * frame.time_base) for frame in container.demux(video=0) if frame.pts is not None]
+            self.assertEqual(len(stamps), 5)
+            self.assertTrue(all(b > a for a, b in zip(stamps, stamps[1:])), stamps)
+            # 全部压在起点附近，不会把视频整体推后。
+            self.assertLess(max(stamps), 1e-6)
 
     def test_late_camera_start_is_reported(self):
         # 每个 Episode 都新起 rosbag2，各话题订阅匹配完成时刻不同；晚到的话题要点名。

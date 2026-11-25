@@ -32,6 +32,8 @@ export interface LeRobotDataContextType {
   subscribeFrameIndex: (callback: FrameIndexSubscriber) => () => void;
   /** 播放状态订阅：同样不触发 React 渲染，供视频面板决定原生播放还是逐帧 seek */
   subscribePlaybackState: (callback: PlaybackStateSubscriber) => () => void;
+  /** 播放中视频领先时，让帧号追上视频，避免把画面倒回去重放 */
+  syncFrameIndex: (frameIndex: number) => void;
   getFrameIndex: () => number;
   dataLoader: LeRobotDataLoader | null;
   /** Isolated per LeRobotDataProvider; never use the deprecated module singleton in UI code. */

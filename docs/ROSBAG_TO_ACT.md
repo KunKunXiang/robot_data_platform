@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | `observation.images.camera1` | `/camera1/image_h264`，其次 `/camera1/image_raw` | 距固定网格最近的图像 |
 | `observation.images.camera2` | 对应的 camera2 topic | 以已选 camera1 的时间为锚点匹配 |
-| `observation.images.camera3/4` | `/camera3/4/image_raw/compressed`，可选 | 最近 JPEG 图像 |
+| `observation.images.camera3/4` | `/camera3/4/image_h264`，其次旧版 `/camera3/4/image_raw/compressed`，可选 | 最近 H264 或 JPEG 图像 |
 | `observation.state` | `/joint_states` | 按关节 `1..6` 重排的最近实际反馈 |
 | `action` | `/arm_position_controller/commands`（5 维）和 `/gripper_position_controller/commands`（1 维） | 不晚于采样时刻的最新目标 |
 | `observation.source_time` | 原始采样网格 | 相对每轮有效重叠起点的秒数 |
@@ -27,7 +27,8 @@
 
 图像和关节状态默认使用 **`header.stamp`**，控制器命令没有 header，使用 bag 接收时间。
 H.264 压缩数据始终按 bag 顺序送入解码器；录制开头丢弃无法独立解码的非关键帧，
-直到完整的 SPS/PPS/IDR。写入每轮之前检查解码帧数和时间戳数量一致。
+直到完整的 SPS/PPS/IDR；这适用于四路 H264，`dropped_initial_h264_frames` 分别记录各路前缀数量。
+写入每轮之前检查解码帧数和时间戳数量一致。
 当前帧到时间戳映射要求源时间严格递增，重排/B 帧或重复时间戳会报错，不能盲目排序压缩包。
 
 旧 bag 没有有效 header 时，先检查时钟，再显式选 `--timestamp-source received`。

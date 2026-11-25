@@ -20,6 +20,12 @@ if [ -z "${PYTHON_PATH:-}" ]; then
     fi
 fi
 export PYTHON_PATH
+# Video conversion uses ffmpeg/ffprobe shipped with the selected Python environment.
+_video_tools_dir="$(dirname "$PYTHON_PATH")"
+if [ -x "$_video_tools_dir/ffmpeg" ] && [ -x "$_video_tools_dir/ffprobe" ]; then
+    export PATH="$_video_tools_dir:$PATH"
+fi
+unset _video_tools_dir
 export LEROBOT_PYTHON_PATH="${LEROBOT_PYTHON_PATH:-$PYTHON_PATH}"
 export PORT="${PORT:-5173}"
 export ENABLE_CAMERA="${ENABLE_CAMERA:-1}"

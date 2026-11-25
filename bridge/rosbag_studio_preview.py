@@ -272,6 +272,13 @@ def remux_h264(directory, topic, output, origin, target_shape=None, warnings=Non
             payload = bytes(message.data)
             nals = re.split(b'\x00\x00\x00?\x01', payload)
             keyframe = any(nal and nal[0] & 31 == 5 for nal in nals)
+            capture_stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
+            # Some third-party cameras use another epoch; fall back to the bag clock.
+            if capture_stamp <= 0 or abs(capture_stamp - receive_stamp) > 60_000_000_000:
+                capture_stamp = int(receive_stamp)
+            # 订阅匹配的瞬间，发布端会把匹配前采集的缓冲帧一次性回灌进来。
+            # 这些帧早于 Episode 起点，但不丢：丢掉首个关键帧会让后面一整段
+            # 无法解码，它们的 PTS 统一压到起点（见下方 dts 计算）。
             if container is None:
                 if not keyframe or not any(nal and nal[0] & 31 == 7 for nal in nals):
                     continue
@@ -285,10 +292,6 @@ def remux_h264(directory, topic, output, origin, target_shape=None, warnings=Non
                     container = av.open(str(output), 'w', options={'movflags': '+faststart'})
                     stream = container.add_stream_from_template(template)
                     stream.time_base = Fraction(1, 1_000_000_000)
-            capture_stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
-            # Some third-party cameras use another epoch; fall back to the bag clock.
-            if capture_stamp <= 0 or abs(capture_stamp - receive_stamp) > 60_000_000_000:
-                capture_stamp = int(receive_stamp)
             if stamps:
                 if capture_stamp <= stamps[-1]:
                     # 采集侧的相邻两帧采集时刻偶发互换：码流顺序即显示顺序，
@@ -411,7 +414,11 @@ def build_episode(directory, root, output, fps, index, progress, hints, offset, 
             key = f'observation.images.{camera}'
             relative = f'videos/chunk-{index // 1000:03d}/{key}/episode_{index:06d}.mp4'
             video_warnings = []
-            if topic.endswith('/image_h264'):
+            # A dataset can contain older JPEG episodes and newly recorded H264.
+            # Keep the established JPEG preview dimensions when switching codec.
+            hint = hints.get(key, {})
+            legacy_preview = bool(hint) and not hint.get('info', {}).get('stream_copy')
+            if topic.endswith('/image_h264') and not legacy_preview:
                 shape, video_info = remux_h264(directory, topic, output / relative, origin,
                                               hints.get(key, {}).get('shape'), video_warnings)
             else:
@@ -435,8 +442,13 @@ def build_episode(directory, root, output, fps, index, progress, hints, offset, 
                 key, spec, camera_warnings = job.result()
                 warnings.extend(camera_warnings)
                 specs[key] = spec
+        def structure(feature):
+            if 'info' not in feature:
+                return feature
+            return {**feature, 'info': {k: v for k, v in feature['info'].items() if k != 'stream_copy'}}
+
         for key, spec in specs.items():
-            if key in hints and spec != hints[key]:
+            if key in hints and structure(spec) != structure(hints[key]):
                 raise ValueError(f'{key} 的结构与其他 Episode 不一致')
         data_path = output / f'data/chunk-{index // 1000:03d}/episode_{index:06d}.parquet'
         data_path.parent.mkdir(parents=True, exist_ok=True)

@@ -21,6 +21,7 @@ import {
   LeRobotSelectionContext,
   LeRobotUiContext,
   LeRobotSubtaskContext,
+  type FrameIndexChangeSource,
   type FrameIndexSubscriber,
   type PlaybackState,
   type PlaybackStateSubscriber,
@@ -220,7 +221,7 @@ export const LeRobotDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     // 延迟到微任务，避免订阅方在同一调用栈里读取到尚未稳定的闭包状态。
     queueMicrotask(() => {
       if (!frameSubscribersRef.current.has(callback)) return;
-      callback(frameIndexRef.current);
+      callback(frameIndexRef.current, 'playback');
     });
     return () => {
       frameSubscribersRef.current.delete(callback);
@@ -232,15 +233,18 @@ export const LeRobotDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
   }, []);
 
   // 通知所有帧索引订阅者（不触发React渲染！）
-  const notifyFrameSubscribers = useCallback((newIndex: number) => {
-    frameSubscribersRef.current.forEach((callback) => {
-      try {
-        callback(newIndex);
-      } catch (e) {
-        console.error('Frame subscriber error:', e);
-      }
-    });
-  }, []);
+  const notifyFrameSubscribers = useCallback(
+    (newIndex: number, source: FrameIndexChangeSource = 'seek') => {
+      frameSubscribersRef.current.forEach((callback) => {
+        try {
+          callback(newIndex, source);
+        } catch (e) {
+          console.error('Frame subscriber error:', e);
+        }
+      });
+    },
+    [],
+  );
 
   const {
     subscribeFeature,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MutableRefObject } from 'react';
 import type { EpisodeMetadata, PlaybackMode, EpisodeTrimRange } from '@/core';
+import type { FrameIndexChangeSource } from './LeRobotContext';
 import { PlaybackEngine } from '../services/PlaybackEngine';
 
 export class PendingPlaybackIntent {
@@ -33,7 +34,7 @@ type UsePlaybackBridgeOptions = {
   isBusy: boolean;
   frameCount: number;
   frameIndexRef: MutableRefObject<number>;
-  notifyFrameSubscribers: (index: number) => void;
+  notifyFrameSubscribers: (index: number, source: FrameIndexChangeSource) => void;
   fps: number | null | undefined;
   playbackSpeed: number;
   playbackMode: PlaybackMode;
@@ -80,7 +81,7 @@ export function usePlaybackBridge({
       if (index < 0 || index >= frameCount) return;
       frameIndexRef.current = index;
       if (!isPlaying) setCurrentFrameIndex(index);
-      notifyFrameSubscribers(index);
+      notifyFrameSubscribers(index, 'seek');
     },
     [frameCount, frameIndexRef, isPlaying, notifyFrameSubscribers],
   );
@@ -123,7 +124,7 @@ export function usePlaybackBridge({
       setFrameIndexSilent: (index) => {
         frameIndexRef.current = index;
       },
-      notifyFrame: notifyFrameSubscribers,
+      notifyFrame: (index) => notifyFrameSubscribers(index, 'playback'),
       getFrameCount: () => frameCount,
       getPreviewRange: () => previewRangeRef.current,
       getFps: () => fps || 30,

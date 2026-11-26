@@ -15,7 +15,11 @@ import type { ValidationReport, SubtaskSegment, SubtaskCoverage, SubtaskTable } 
 import type { PendingSubtaskRange } from './useSubtaskAnnotation';
 
 // 帧索引订阅者回调类型
-export type FrameIndexSubscriber = (frameIndex: number) => void;
+export type FrameIndexChangeSource = 'playback' | 'seek';
+export type FrameIndexSubscriber = (
+  frameIndex: number,
+  source: FrameIndexChangeSource,
+) => void;
 
 /** 播放状态（是否播放中、倍速），仅供需要同步 <video> 的组件使用 */
 export type PlaybackState = { isPlaying: boolean; speed: number };

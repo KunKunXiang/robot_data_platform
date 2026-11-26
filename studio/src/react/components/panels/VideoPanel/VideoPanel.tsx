@@ -325,12 +325,12 @@ const VideoPanelContent: React.FC<VideoPanelProps> = ({ params }) => {
   }, [subscribePlaybackState, seekToFrame]);
 
   /**
-   * 帧同步：播放中只纠正大偏差，其余交给原生播放。
+   * 帧同步：用户跳转直接对齐；播放中只纠正大偏差，其余交给原生播放。
    */
   useEffect(() => {
     if (!hasVideo || !episodeRangeRef.current) return;
 
-    const unsubscribe = subscribeFrameIndex((frameIndex) => {
+    const unsubscribe = subscribeFrameIndex((frameIndex, source) => {
       lastFrameIndexRef.current = frameIndex;
       const video = videoRef.current;
       const range = episodeRangeRef.current;
@@ -339,6 +339,10 @@ const VideoPanelContent: React.FC<VideoPanelProps> = ({ params }) => {
 
       if (playbackStateRef.current.isPlaying) {
         if (video.paused) void video.play().catch(() => undefined);
+        if (source === 'seek') {
+          seekToFrame(frameIndex);
+          return;
+        }
         const fps = info?.fps ?? 30;
         const targetTime = Math.max(range.start, Math.min(range.start + frameIndex / fps, range.end));
         const drift = video.currentTime - targetTime;
@@ -363,7 +367,7 @@ const VideoPanelContent: React.FC<VideoPanelProps> = ({ params }) => {
     });
 
     return unsubscribe;
-  }, [hasVideo, info, subscribeFrameIndex, seekToFrame]);
+  }, [hasVideo, info, subscribeFrameIndex, seekToFrame, syncFrameIndex]);
 
   return (
     <div className="group relative flex h-full w-full items-center justify-center overflow-hidden bg-black">

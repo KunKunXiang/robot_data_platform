@@ -28,7 +28,7 @@ Orin 发布 `/left/image_h264` 和 `/right/image_h264`，消息为 `sensor_msgs/
 - 网页相机桥接路径接受 JPEG，`handleRosCameraFrame()` 检查 JPEG 魔数。
 - 录制列表默认使用并始终加入 `/camera1/image_raw`、`/camera2/image_raw`。
 - `BagRecorderProcess` 当前相机 QoS 配置针对上述 raw 图像话题。
-- `tools/rosbag_to_act/rosbag_to_lerobot.py` 要求这两路 `sensor_msgs/msg/Image`，不支持直接读取 H.264 话题。
+- `tools/rosbag_to_lerobot/rosbag_to_lerobot.py` 要求这两路 `sensor_msgs/msg/Image`，不支持直接读取 H.264 话题。
 
 因此不能只重映射名字就完成接入。应增加保留源时间戳的 H.264 接收/解码或录制适配。预览可单独使用 JPEG；正式录制建议保留编码视频与帧级时间索引，再离线解码转换，减少重复编码及磁盘负担。
 

@@ -278,7 +278,7 @@ ROSBAG_PLUGIN_PREFIX=/path/to/ros/plugin/prefix ./start_data_platform.sh
 
 ## ROS bag 转 LeRobot 数据集（ACT / π0.5）
 
-正式入口为 `tools/rosbag_to_act/rosbag_to_lerobot.py`，默认 **1280×720、30 FPS、
+正式入口为 `tools/rosbag_to_lerobot/rosbag_to_lerobot.py`，默认 **1280×720、30 FPS、
 四路 RGB（camera3/4 可选）、无 depth**。原始 bag 保持只读，输出 LeRobot v3。
 图像和关节状态用 `header.stamp` 对齐，动作使用采样时刻之前最新的控制器命令；
 状态和动作均为关节 `1..6` 的弧度。H.264 从首个完整关键帧开始解码，逐帧写入避免整轮图像占满内存。

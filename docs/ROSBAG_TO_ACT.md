@@ -1,6 +1,6 @@
 # ROS bag → LeRobot v3（ACT / π0.5）
 
-正式入口是仓库内的 `tools/rosbag_to_act/rosbag_to_lerobot.py`，也可用
+正式入口是仓库内的 `tools/rosbag_to_lerobot/rosbag_to_lerobot.py`，也可用
 `scripts/convert_rosbag.sh` 自动加载 ROS 与 MCAP 插件环境。不需要另外复制本机临时脚本。
 输入是包含 `episode_xxxx/metadata.yaml` 和 MCAP 文件的目录；转换只读取 bag，
 输出是独立的 LeRobot v3 数据集，不会上传 Hugging Face。
@@ -153,7 +153,7 @@ Parquet 轮数/帧数、视频长度和采样配置，再重建统计、清除�
 ```bash
 source scripts/rosbag_environment.sh
 RUN_NVENC_TESTS=1 "$LEROBOT_PYTHON" -m unittest discover \
-  -s tools/rosbag_to_act -p 'test_*.py' -v
+  -s tools/rosbag_to_lerobot -p 'test_*.py' -v
 "$LEROBOT_PYTHON" -m unittest bridge.test_lerobot_dataset_compat -v
 ```
 

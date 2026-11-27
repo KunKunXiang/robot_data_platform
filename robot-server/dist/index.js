@@ -2306,6 +2306,32 @@ app.get("/api/datasets/:dataset/studio-manifest", (req, res) => {
         let viewRoot = fs_1.default.realpathSync(root);
         let previewVersion = "";
         let previewIssues = [];
+        // Raw rosbag mode: list the original .mcap files so Studio can decode
+        // them natively via RosbagDataSource - no Python conversion, no 25G cache.
+        if (req.query.raw === "1" && !fs_1.default.existsSync(path_1.default.join(root, "meta/info.json")) && studioRosbagPreview.isBag(root)) {
+            const rawFiles = [];
+            const walkRaw = (dir, prefix) => {
+                for (const entry of fs_1.default.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+                    if (entry.name.startsWith("."))
+                        continue;
+                    const abs = path_1.default.join(dir, entry.name);
+                    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+                    if (entry.isDirectory())
+                        walkRaw(abs, rel);
+                    else if (entry.isFile() && /\.(mcap|db3|yaml)$/i.test(entry.name)) {
+                        rawFiles.push({
+                            logicalPath: rel,
+                            url: `/studio-files/${encodeURIComponent(dataset)}/${rel.split("/").map(encodeURIComponent).join("/")}`,
+                            sizeBytes: fs_1.default.statSync(abs).size,
+                            contentType: "application/octet-stream",
+                        });
+                    }
+                }
+            };
+            walkRaw(root, "");
+            res.json({ ok: true, name: dataset, sourceFormat: "rosbag2", raw: true, files: rawFiles });
+            return;
+        }
         if (!fs_1.default.existsSync(path_1.default.join(root, "meta/info.json")) && studioRosbagPreview.isBag(root)) {
             if (recordingStatus.dataset === dataset && ["preparing", "recording", "saving"].includes(recordingStatus.state)) {
                 res.status(409).json({ ok: false, error: "请结束当前录制后再打开 ROS bag 预览" });

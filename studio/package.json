@@ -124,6 +124,9 @@
   "dependencies": {
     "@base-ui/react": "^1.7.0",
     "@fontsource-variable/geist": "^5.3.0",
+    "@foxglove/rosmsg": "^5.0.5",
+    "@foxglove/rosmsg2-serialization": "^3.1.2",
+    "@mcap/core": "^2.4.0",
     "@zip.js/zip.js": "^2.8.51",
     "apache-arrow": "^21.2.0",
     "class-variance-authority": "^0.7.1",

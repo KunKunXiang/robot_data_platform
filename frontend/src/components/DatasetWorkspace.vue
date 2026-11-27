@@ -334,7 +334,9 @@ function toggleDatasetSelected(name: string) { selectedDatasetNames.has(name) ? 
 function toggleAllDatasets() { if (allDatasetsSelected.value) managerDatasets.value.forEach((item) => selectedDatasetNames.delete(item.name)); else managerDatasets.value.forEach((item) => selectedDatasetNames.add(item.name)); }
 function clearManagerFilters() { datasetQuery.value = ""; datasetType.value = "all"; reviewFilter.value = "all"; projectFilter.value = "all"; }
 function openStudio(item: DatasetSummary) {
-  const manifest = `/api/datasets/${encodeURIComponent(item.name)}/studio-manifest`;
+  // raw=1: Studio reads rosbag .mcap natively (no server-side preview
+  // conversion / 25G cache). Ignored for native LeRobot datasets.
+  const manifest = `/api/datasets/${encodeURIComponent(item.name)}/studio-manifest?raw=1`;
   window.location.assign(`/studio/?manifest=${encodeURIComponent(manifest)}`);
 }
 function openSection(section: DataSection) {

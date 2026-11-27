@@ -29,7 +29,7 @@ import {
   getArchiveKindFromUrl,
 } from '@/platform';
 import { preflightRemoteArchive, translateRemotePreflightFailure } from '@/platform';
-import { RemoteManifestDataSource } from '@/platform';
+import { RemoteManifestDataSource, RosbagDataSource } from '@/platform';
 import type { DataSource, RemoteFileEntry } from '@/platform';
 import { deleteHandle, getHandle, putHandle } from '@/platform';
 import { canUseFileSystemAccess, supportsHandlePersistence, verifyPermission } from '@/platform';
@@ -145,7 +145,26 @@ export class SourceController {
   }
 
   private async initializeSource(source: DataSource) {
-    await this.deps.initialize(source);
+    // Rosbag datasets (raw .mcap files, no meta/info.json) are wrapped in a
+    // virtual DataSource that presents LeRobot v2.1 layout. No server-side
+    // conversion, no on-disk cache.
+    const resolved = await this.maybeWrapRosbag(source);
+    await this.deps.initialize(resolved);
+  }
+
+  private async maybeWrapRosbag(source: DataSource): Promise<DataSource> {
+    if (!source.listPaths) return source;
+    try {
+      const paths = await source.listPaths();
+      const hasInfo = paths.includes('meta/info.json');
+      const hasMcap = paths.some((p) => p.toLowerCase().endsWith('.mcap'));
+      if (!hasInfo && hasMcap) {
+        return new RosbagDataSource(source, paths, { label: 'ROS2 rosbag' });
+      }
+    } catch (e) {
+      console.warn('[studio] rosbag detection failed', e);
+    }
+    return source;
   }
 
   private async resetToWelcome(requested: ParsedSourceUrl | null) {

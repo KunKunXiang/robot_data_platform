@@ -25,6 +25,8 @@ export type { ArchiveKind } from './datasource/ArchiveDataSourceFactory';
 export { RemoteManifestDataSource } from './datasource/RemoteManifestDataSource';
 export type { RemoteFileEntry } from './datasource/RemoteManifestDataSource';
 
+export { RosbagDataSource } from './datasource/RosbagDataSource';
+
 export {
   preflightRemoteArchive,
   translateRemotePreflightFailure,

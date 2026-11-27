@@ -165,6 +165,20 @@ npm_install() {
     npm install || npm install --registry=https://registry.npmmirror.com
 }
 
+# 依赖清单比上次安装记录新时，说明拉取更新后新增了依赖，必须重新安装。
+# 仅靠"构建工具是否存在"判断会漏掉这种情况：旧 node_modules 里已有 vite/tsc，
+# 但新依赖（如 @mcap/core）尚未安装，构建就会报 Cannot find module。
+needs_install() {
+    local pkg_dir="$1"
+    [ -d "$pkg_dir/node_modules" ] || return 0
+    local stamp="$pkg_dir/node_modules/.package-lock.json"
+    if [ -f "$pkg_dir/package-lock.json" ]; then
+        [ -f "$stamp" ] || return 0
+        [ "$pkg_dir/package-lock.json" -nt "$stamp" ] && return 0
+    fi
+    return 1
+}
+
 # 原生模块检查：better-sqlite3 保存登录与权限数据，必须可用。
 # wrtc 的平台二进制缺失时服务会自动降级为无 WebRTC，不阻断启动。
 if ! (cd "$DIR/robot-server" && node -e "const Database = require('better-sqlite3'); new Database(':memory:');" >/dev/null 2>&1); then
@@ -239,15 +253,15 @@ restore_npm_bins "$DIR/frontend"
 restore_npm_bins "$DIR/studio"
 
 # 本地修复后仍缺少构建工具时才联网安装。
-if [ ! -x "$DIR/robot-server/node_modules/.bin/tsc" ]; then
+if [ ! -x "$DIR/robot-server/node_modules/.bin/tsc" ] || needs_install "$DIR/robot-server"; then
     echo "安装 robot-server 依赖..."
     cd "$DIR/robot-server" && npm_install
 fi
-if [ ! -x "$DIR/frontend/node_modules/.bin/vite" ]; then
+if [ ! -x "$DIR/frontend/node_modules/.bin/vite" ] || needs_install "$DIR/frontend"; then
     echo "安装 frontend 依赖..."
     cd "$DIR/frontend" && npm_install
 fi
-if [ ! -x "$DIR/studio/node_modules/.bin/vite" ]; then
+if [ ! -x "$DIR/studio/node_modules/.bin/vite" ] || needs_install "$DIR/studio"; then
     echo "安装 studio 依赖..."
     cd "$DIR/studio" && npm_install
 fi

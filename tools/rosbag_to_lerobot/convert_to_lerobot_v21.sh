@@ -87,7 +87,9 @@ if [ -z "$REPO_ID" ]; then
     REPO_ID="local/$(basename "$OUTPUT_DIR")"
 fi
 
+set +u
 source "$REPO_ROOT/scripts/rosbag_environment.sh"
+set -u
 export PYTHONPATH="$LEROBOT_V21_SRC:${PYTHONPATH:-}"
 export LEROBOT_TEMP_IMAGE_ROOT="$TEMP_IMAGE_ROOT/$(basename "$OUTPUT_DIR")_$$"
 

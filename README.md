@@ -360,6 +360,29 @@ LeRobot 数据集中的 16 位单通道 PNG 和 TIFF 深度图会先读取完整
 输出保留其他数值列和 RGB 视频，更新深度 PNG、彩色预览、逐 Episode 与全局深度统计；原数据集保持不变。`meta/temporal_depth_report.json` 记录参数、源文件哈希、噪声对比和校验结果，`validation/temporal-comparison.mp4` 按 RGB／原深度／处理后深度并排显示。可加 `--evaluate 180`，先在独立的输出目录评估前 180 帧；评估输出不包含完整数据集索引。当前工具要求每个 Episode 独占一个完整数据 Parquet，RGB 为固定帧率。
 
 
+### 双目推断度量深度
+
+对于只有两路 RGB 录像、没有深度传感器的数据集（如 1210 的 4 路 H264 录制），
+可用 `tools/stereo_depth/` 离线推断双目度量深度：
+
+```bash
+/home/zju/miniconda3/envs/lerobot/bin/python3 \
+  tools/stereo_depth/add_stereo_depth_to_lerobot_v21.py \
+  /home/zju/lerobot_datasets/1210_v21_clean \
+  /home/zju/lerobot_datasets/1210_v21_clean_20ep_depth \
+  --calibration tools/stereo_calib_20261214/calibration_20261214.json \
+  --num-episodes 20 --inference-width 1280 --inference-height 720 \
+  --preview-min-m 0.55 --preview-max-m 0.85
+```
+
+工具按标定对 `observation.images.camera2`（左）/`camera1`（右）做去畸变与极线校正，
+用 Fast-FoundationStereo 推断 uint16 毫米深度，输出新数据集：新增
+`observation.images.depth`（无损 PNG 存进 episode parquet）与
+`observation.images.depth_preview`（Turbo 伪彩色预览视频），并写入
+`meta/calibration.json`、`meta/depth.json`。原数据集只读；深度特征带
+`is_depth_map`、`depth_unit: "mm"`、`preview_range_m`，可直接在 Studio 中显示。
+模型与标定要求、参数说明见 [tools/stereo_depth/README.md](tools/stereo_depth/README.md)。
+
 ## 导出通过审核的片段
 
 「数据选集」页除了发布清单，还可以把已通过审核的 Episode 导出成一个新的 LeRobot v3 数据集：

@@ -16,6 +16,8 @@ export interface ParquetEpisodeInput {
   fps: number;
   /** Global row offset across all episodes. */
   rowOffset: number;
+  /** Index of the episode's task label in the virtual meta/tasks.jsonl. */
+  taskIndex: number;
   numeric: NumericGrid;
 }
 
@@ -35,19 +37,19 @@ function listVector(rows: number[][], width: number): arrow.Vector {
  * `action.arm`/`action.gripper` columns.
  */
 export async function buildEpisodeParquet(input: ParquetEpisodeInput): Promise<Uint8Array> {
-  const { episodeIndex, count, fps, rowOffset, numeric } = input;
+  const { episodeIndex, count, fps, rowOffset, taskIndex, numeric } = input;
   const timestamp = new Float32Array(count);
   const frameIndex = new Int32Array(count);
   const episodeIndexCol = new Int32Array(count);
   const indexCol = new Int32Array(count);
-  const taskIndex = new Int32Array(count);
+  const taskIndexCol = new Int32Array(count);
 
   for (let i = 0; i < count; i++) {
     timestamp[i] = i / fps;
     frameIndex[i] = i;
     episodeIndexCol[i] = episodeIndex;
     indexCol[i] = rowOffset + i;
-    taskIndex[i] = 0;
+    taskIndexCol[i] = taskIndex;
   }
 
   const stateWidth = count ? numeric.observationState[0].length : 6;
@@ -58,7 +60,7 @@ export async function buildEpisodeParquet(input: ParquetEpisodeInput): Promise<U
     frame_index: scalarVector(frameIndex, new arrow.Int32()),
     episode_index: scalarVector(episodeIndexCol, new arrow.Int32()),
     index: scalarVector(indexCol, new arrow.Int32()),
-    task_index: scalarVector(taskIndex, new arrow.Int32()),
+    task_index: scalarVector(taskIndexCol, new arrow.Int32()),
     "observation.state": listVector(numeric.observationState, stateWidth),
   };
 

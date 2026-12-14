@@ -3,10 +3,9 @@ import { McapWriter } from "@mcap/core";
 import type { IWritable } from "@mcap/core";
 import { parse as parseRosMsg } from "@foxglove/rosmsg";
 import { MessageWriter } from "@foxglove/rosmsg2-serialization";
-import { getReaderForSchema, decodeMessage } from "../src/platform/rosbag/rosMsgDefs";
+import { getReaderForSchema } from "../src/platform/rosbag/rosMsgDefs";
 import { McapReader, discoverEpisodes, type McapByteSource } from "../src/platform/rosbag/mcapReader";
 import { buildNumericGrid, STATE_TOPIC, ARM_TOPIC, GRIPPER_TOPIC } from "../src/platform/rosbag/numeric";
-import type { DecodedMessage } from "../src/platform/rosbag/mcapReader";
 
 class MemoryWritable implements IWritable {
   private chunks: Uint8Array[] = [];
@@ -155,6 +154,57 @@ describe("rosbag native decoding", () => {
   });
 });
 
+describe("H264 access units", () => {
+  const sc = [0x00, 0x00, 0x00, 0x01];
+  const bytes = (...parts: ArrayLike<number>[]) => Uint8Array.from(parts.flatMap((p) => Array.from(p)));
+  const sps = bytes(sc, [0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9]);
+  const pps = bytes([0x00, 0x00, 0x01], [0x68, 0xee, 0x3c, 0xb0]);
+  const idr = bytes(sc, [0x65, 0x88, 0x84, 0x00]);
+  const delta = bytes(sc, [0x41, 0x9a, 0x02, 0x01]);
+  const msg = (data: Uint8Array, ptsNs: number) => ({
+    value: { header: { stamp: { sec: 0, nanosec: 0 } }, format: "h264", data },
+    ptsNs,
+  });
+
+  it("drops leading delta frames and starts at the first decodable IDR", async () => {
+    const { h264AccessUnits } = await import("../src/platform/rosbag/decoders");
+    const units = h264AccessUnits([msg(delta, 1), msg(delta, 2), msg(bytes(sps, pps, idr), 3), msg(delta, 4)]);
+    expect(units).toHaveLength(2);
+    expect(units[0].keyframe).toBe(true);
+    expect(units[0].ptsNs).toBe(3);
+    expect(units[1].keyframe).toBe(false);
+  });
+
+  it("marks an access unit without IDR as non-key even when it carries an SPS", async () => {
+    const { h264AccessUnits } = await import("../src/platform/rosbag/decoders");
+    const units = h264AccessUnits([msg(bytes(sps, pps, idr), 1), msg(bytes(sps, pps, delta), 2), msg(delta, 3)]);
+    expect(units.map((u) => u.keyframe)).toEqual([true, false, false]);
+  });
+
+  it("strips the leading Annex-B start code from stored access units", async () => {
+    const { h264AccessUnits } = await import("../src/platform/rosbag/decoders");
+    const units = h264AccessUnits([msg(bytes(sps, pps, idr), 1)]);
+    expect(Array.from(units[0].data.subarray(0, 4))).toEqual([0x67, 0x64, 0x00, 0x1f]);
+  });
+
+  it("remuxes access units into a browser-playable MP4", async () => {
+    // Minimal SPS/PPS/IDR the muxer only needs to parse for dimensions.
+    const { muxH264ToMp4 } = await import("../src/platform/rosbag/videoMux");
+    const { h264AccessUnits } = await import("../src/platform/rosbag/decoders");
+    const units = h264AccessUnits([
+      msg(bytes(sps, pps, idr), 1_000_000_000),
+      msg(delta, 1_033_333_333),
+      msg(delta, 1_066_666_666),
+    ]);
+    const result = await muxH264ToMp4(units, { fps: 30 });
+    expect(result).not.toBeNull();
+    expect(result!.width).toBeGreaterThan(0);
+    expect(result!.height).toBeGreaterThan(0);
+    expect(result!.frameCount).toBe(3);
+    expect(result!.blob.size).toBeGreaterThan(0);
+  });
+});
+
 describe("RosbagDataSource virtual dataset", () => {
   it("exposes virtual LeRobot v2.1 metadata and parquet from a rosbag", async () => {
     const bytes = await makeMcap();
@@ -179,6 +229,70 @@ describe("RosbagDataSource virtual dataset", () => {
     // URL; that path is covered by the export tests and production build.
     expect(await ds.exists("data/chunk-000/episode_000000.parquet")).toBe(true);
     expect((await ds.listPaths()).length).toBeGreaterThan(1);
+    ds.clear();
+  });
+
+  it("reads per-episode task descriptions from sidecar JSON into tasks.jsonl", async () => {
+    const bytes = await makeMcap();
+    const sidecars: Record<string, string> = {
+      "episode_0000.json": JSON.stringify({ task: "pick left bread" }),
+      "episode_0001.json": JSON.stringify({ task: "pick right bread" }),
+      "episode_0002.json": JSON.stringify({ task: "pick left bread" }),
+    };
+    const paths = Object.keys(sidecars).map(
+      (name, i) => `episode_${String(i).padStart(4, "0")}/episode_${String(i).padStart(4, "0")}_0.mcap`,
+    );
+    const inner: import("../src/core").DataSource = {
+      exists: async (p) => p in sidecars || paths.includes(p),
+      readText: async (p) => {
+        if (!(p in sidecars)) throw new Error(`no text at ${p}`);
+        return sidecars[p];
+      },
+      readBytes: async () => bytes,
+      getObjectUrl: async () => { throw new Error("no video in test"); },
+      clear: () => {},
+      listPaths: async () => paths,
+    };
+    const { RosbagDataSource } = await import("../src/platform/datasource/RosbagDataSource");
+    const ds = new RosbagDataSource(inner, paths);
+    const info = JSON.parse(await ds.readText("meta/info.json"));
+    expect(info.total_tasks).toBe(2);
+    const tasks = (await ds.readText("meta/tasks.jsonl"))
+      .trim()
+      .split("\n")
+      .map(JSON.parse);
+    expect(tasks).toEqual([
+      { task_index: 0, task: "pick left bread" },
+      { task_index: 1, task: "pick right bread" },
+    ]);
+    const eps = (await ds.readText("meta/episodes.jsonl"))
+      .trim()
+      .split("\n")
+      .map(JSON.parse);
+    expect(eps.map((e: { task_index: number }) => e.task_index)).toEqual([0, 1, 0]);
+    expect(eps[0].tasks).toEqual(["pick left bread"]);
+    expect(eps[1].tasks).toEqual(["pick right bread"]);
+    ds.clear();
+  });
+
+  it("falls back to a generic task when no sidecar exists", async () => {
+    const bytes = await makeMcap();
+    const inner: import("../src/core").DataSource = {
+      exists: async (p) => p === "episode_0000/episode_0000_0.mcap",
+      readText: async () => { throw new Error("no text"); },
+      readBytes: async () => bytes,
+      getObjectUrl: async () => { throw new Error("no video in test"); },
+      clear: () => {},
+      listPaths: async () => ["episode_0000/episode_0000_0.mcap"],
+    };
+    const { RosbagDataSource } = await import("../src/platform/datasource/RosbagDataSource");
+    const ds = new RosbagDataSource(inner, ["episode_0000/episode_0000_0.mcap"]);
+    const info = JSON.parse(await ds.readText("meta/info.json"));
+    expect(info.total_tasks).toBe(1);
+    expect(JSON.parse((await ds.readText("meta/tasks.jsonl")).trim())).toEqual({
+      task_index: 0,
+      task: "rosbag replay",
+    });
     ds.clear();
   });
 });

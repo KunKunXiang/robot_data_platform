@@ -13,41 +13,38 @@ import type { H264AccessUnit } from "./decoders";
 const NAL_SPS = 7;
 const NAL_PPS = 8;
 
+/**
+ * Strip the leading Annex-B start code. rosbag2 camera topics carry one
+ * access unit per message, which may begin with 0x00000001 or 0x000001.
+ */
+export function stripStartCode(data: Uint8Array): Uint8Array {
+  if (data.length >= 4 && data[0] === 0 && data[1] === 0 && data[2] === 0 && data[3] === 1) {
+    return data.subarray(4);
+  }
+  if (data.length >= 3 && data[0] === 0 && data[1] === 0 && data[2] === 1) {
+    return data.subarray(3);
+  }
+  return data;
+}
+
+/** Split an Annex-B buffer into NAL units (without their start codes). */
 function splitAnnexB(data: Uint8Array): Uint8Array[] {
   const nals: Uint8Array[] = [];
-  let i = 0;
-  while (i < data.length) {
-    // find start code
-    let sc = -1;
-    let scLen = 0;
-    if (i + 3 < data.length && data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
-      sc = i;
-      scLen = 3;
-    } else if (
-      i + 4 < data.length &&
-      data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 0 && data[i + 3] === 1
-    ) {
-      sc = i;
-      scLen = 4;
+  const view = stripStartCode(data);
+  let start = 0;
+  for (let j = 0; j + 2 < view.length; j++) {
+    if (view[j] !== 0 || view[j + 1] !== 0) continue;
+    let next = -1;
+    if (view[j + 2] === 1) next = j + 3;
+    else if (view[j + 2] === 0 && j + 3 < view.length && view[j + 3] === 1) next = j + 4;
+    if (next >= 0) {
+      if (j > start) nals.push(view.subarray(start, j));
+      start = next;
+      j = next - 1;
     }
-    if (sc < 0) break;
-    const start = sc + scLen;
-    let end = data.length;
-    // find next start code
-    for (let j = start; j + 2 < data.length; j++) {
-      if (data[j] === 0 && data[j + 1] === 0 && data[j + 2] === 1) {
-        end = j;
-        break;
-      }
-      if (j + 3 < data.length && data[j] === 0 && data[j + 1] === 0 && data[j + 2] === 0 && data[j + 3] === 1) {
-        end = j;
-        break;
-      }
-    }
-    if (end > start) nals.push(data.subarray(start, end));
-    i = end;
   }
-  return nals;
+  if (view.length > start) nals.push(view.subarray(start, view.length));
+  return nals.filter((nal) => nal.length > 0);
 }
 
 function nalType(nal: Uint8Array): number {

@@ -24,6 +24,9 @@ import { muxH264ToMp4 } from "../rosbag/videoMux";
 
 const DEFAULT_FPS = 30;
 
+/** Fallback task label when an episode has no sidecar task description. */
+const FALLBACK_TASK = "rosbag replay";
+
 /** Metadata gathered from one episode's mcap, enough to serve virtual files. */
 interface EpisodeMeta {
   ref: EpisodeRef;
@@ -34,6 +37,10 @@ interface EpisodeMeta {
   cameraTopics: string[];
   h264Topic: string | null;
   rowOffset: number;
+  /** Task description from the recorder's episode sidecar (or fallback). */
+  task: string;
+  /** Index into the deduplicated task list (meta/tasks.jsonl). */
+  taskIndex: number;
 }
 
 interface BlobEntry {
@@ -156,6 +163,35 @@ function dataSourceByteSource(inner: DataSource, path: string): McapByteSource {
   };
 }
 
+/**
+ * Read the recorder's `task` description for an episode.
+ *
+ * The platform recorder writes one sidecar per episode next to the bag:
+ * `episode_0000/episode_0000_0.mcap` + `episode_0000.json`, with fields
+ * `{ dataset, task, robotType, episode, ... }`. Older/single-file exports put
+ * the task in `episode.json` inside the bag directory. Both are optional; when
+ * neither exists the episode keeps a generic label.
+ */
+async function readEpisodeTask(inner: DataSource, ref: EpisodeRef): Promise<string> {
+  const candidates: string[] = [];
+  if (ref.bagDir) {
+    candidates.push(`${ref.bagDir}.json`, `${ref.bagDir}/episode.json`);
+  } else {
+    candidates.push("episode.json");
+  }
+  for (const candidate of candidates) {
+    try {
+      if (inner.exists && !(await inner.exists(candidate))) continue;
+      const parsed = JSON.parse(await inner.readText(candidate)) as { task?: unknown };
+      const task = typeof parsed?.task === "string" ? parsed.task.trim() : "";
+      if (task) return task;
+    } catch {
+      /* sidecar missing or malformed: try the next candidate */
+    }
+  }
+  return "";
+}
+
 export interface RosbagDataSourceOptions {
   fps?: number;
   maxCachedVideos?: number;
@@ -171,6 +207,8 @@ export class RosbagDataSource implements DataSource {
 
   private initialized = false;
   private episodes: EpisodeMeta[] = [];
+  /** Deduplicated task labels in task_index order (mirrors meta/tasks.jsonl). */
+  private tasksText: string[] = [];
   private virtualText = new Map<string, string>();
   private virtualBytes = new Map<string, Uint8Array>();
   private videoLoading = new Map<string, Promise<string>>();
@@ -218,6 +256,8 @@ export class RosbagDataSource implements DataSource {
               cameraTopics: imageTopics.map((t) => t.name),
               h264Topic: imageTopics.find((t) => t.isH264)?.name ?? null,
               rowOffset: 0,
+              task: await readEpisodeTask(this.inner, ref),
+              taskIndex: 0,
             } as EpisodeMeta;
           } catch (e) {
             console.warn(`[studio] skip episode ${ref.path}:`, e);
@@ -243,6 +283,20 @@ export class RosbagDataSource implements DataSource {
   }
 
   private buildVirtualMetadata(episodes: EpisodeMeta[], fps: number, totalFrames: number): void {
+    // Deduplicate task descriptions (from episode sidecars) so tasks.jsonl
+    // lists each distinct task once, and every episode points at its index.
+    const taskToIndex = new Map<string, number>();
+    for (const ep of episodes) {
+      const task = ep.task || FALLBACK_TASK;
+      let index = taskToIndex.get(task);
+      if (index === undefined) {
+        index = taskToIndex.size;
+        taskToIndex.set(task, index);
+      }
+      ep.taskIndex = index;
+    }
+    this.tasksText = [...taskToIndex.keys()];
+
     const cameras = new Set<string>();
     for (const ep of episodes) {
       for (const t of ep.reader.imageTopics()) cameras.add(`observation.images.${t.camera}`);
@@ -266,7 +320,7 @@ export class RosbagDataSource implements DataSource {
       robot_type: "so101_rosbag",
       total_episodes: episodes.length,
       total_frames: totalFrames,
-      total_tasks: 1,
+      total_tasks: this.tasksText.length,
       total_videos: hasH264 ? cameras.size * episodes.length : 0,
       fps,
       chunks_size: 1000,
@@ -282,7 +336,9 @@ export class RosbagDataSource implements DataSource {
     this.virtualText.set("meta/info.json", JSON.stringify(info));
     this.virtualText.set(
       "meta/tasks.jsonl",
-      JSON.stringify({ task_index: 0, task: " rosbag replay" }) + "\n",
+      this.tasksText
+        .map((task, index) => JSON.stringify({ task_index: index, task }))
+        .join("\n") + "\n",
     );
     this.virtualText.set(
       "meta/episodes.jsonl",
@@ -291,8 +347,8 @@ export class RosbagDataSource implements DataSource {
           JSON.stringify({
             episode_index: i,
             length: ep.frameCount,
-            tasks: [" rosbag replay"],
-            task_index: 0,
+            tasks: [this.tasksText[ep.taskIndex] ?? FALLBACK_TASK],
+            task_index: ep.taskIndex,
           }),
         )
         .join("\n") + "\n",
@@ -363,6 +419,7 @@ export class RosbagDataSource implements DataSource {
       count: ep.frameCount,
       fps: ep.fps,
       rowOffset: ep.rowOffset,
+      taskIndex: ep.taskIndex,
       numeric,
     });
   }

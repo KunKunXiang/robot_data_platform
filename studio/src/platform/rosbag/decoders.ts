@@ -4,33 +4,63 @@
  * raw encodings and depth are rendered to RGBA/TURBO colour.
  */
 import type { ImageMsg, CompressedImageMsg } from "./rosMsgDefs";
+import { stripStartCode } from "./videoMux";
 
 export interface H264AccessUnit {
-  /** Encoded H264 access unit bytes (Annex-B NALs). */
+  /** Encoded H264 access unit bytes, starting at the NAL header (no start code). */
   data: Uint8Array;
   /** Presentation timestamp, ns (capture stamp from header or receive fallback). */
   ptsNs: number;
-  /** True when this AU starts with SPS (keyframe). */
+  /** True when this AU starts with SPS and is a random-access (IDR) keyframe. */
   keyframe: boolean;
 }
 
-/** Annex-B NAL start codes: 0x000001 or 0x00000001. */
-function nalUnitType(data: Uint8Array, offset: number): number {
-  // offset points at the NAL header byte (after start code).
-  return data[offset] & 0x1f;
+const NAL_IDR = 5;
+const NAL_SPS = 7;
+const NAL_PPS = 8;
+
+/**
+ * Visit the NAL unit types of an Annex-B access unit without allocating.
+ * Start codes are 0x000001 or 0x00000001; the type is the low 5 bits of the
+ * NAL header byte that follows.
+ */
+function forEachNalType(data: Uint8Array, visit: (type: number) => boolean | void): void {
+  const n = data.length;
+  for (let i = 0; i + 2 < n; i++) {
+    if (data[i] !== 0 || data[i + 1] !== 0) continue;
+    let header = -1;
+    if (data[i + 2] === 1) header = i + 3;
+    else if (data[i + 2] === 0 && i + 3 < n && data[i + 3] === 1) header = i + 4;
+    if (header < 0 || header >= n) {
+      if (header >= n) break;
+      continue;
+    }
+    if (visit(data[header] & 0x1f) === false) return;
+    i = header - 1; // continue scanning after this NAL header
+  }
 }
 
-/** True when a NAL access unit starts with SPS (type 7) - a keyframe. */
+/** True when a NAL access unit starts with SPS (type 7). */
 export function hasSps(data: Uint8Array): boolean {
-  for (let i = 0; i + 3 < data.length; i++) {
-    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
-      return nalUnitType(data, i + 3) === 7;
+  let first = true;
+  let found = false;
+  forEachNalType(data, (type) => {
+    if (first) {
+      first = false;
+      found = type === NAL_SPS;
+      return false;
     }
-    if (i + 4 < data.length && data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 0 && data[i + 3] === 1) {
-      return nalUnitType(data, i + 4) === 7;
-    }
-  }
-  return false;
+    return true;
+  });
+  return found;
+}
+
+interface H264NalSummary {
+  hasSps: boolean;
+  hasPps: boolean;
+  hasIdr: boolean;
+  /** True when the first NAL is (or SPS is immediately followed by) an IDR picture. */
+  hasKeyframe: boolean;
 }
 
 /** True if the message carries H264 based on topic/format name. */
@@ -42,25 +72,53 @@ export function isH264Topic(topicName: string, format: string): boolean {
  * Extract H264 access units from CompressedImage messages.
  *
  * rosbag2 publishes one complete access unit per message (no B-frames in the
- * SO-101 stream), so each message maps to one packet. SPS-less packets before
- * the first keyframe are dropped to avoid undecodable leading frames.
+ * SO-101 stream), so each message maps to one packet. Identical to the Python
+ * `remux_h264`: a recording that starts mid-GOP (this platform's camera stream
+ * repeats SPS/PPS before every IDR, so an IDR can appear without SPS) is
+ * undecodable until the first access unit that carries both SPS and an IDR.
+ * Messages before that are dropped; once started, every message is kept.
  */
 export function h264AccessUnits(
   messages: Array<{ value: CompressedImageMsg; ptsNs: number }>,
 ): H264AccessUnit[] {
   const out: H264AccessUnit[] = [];
-  let seenKeyframe = false;
+  let started = false;
   for (const { value, ptsNs } of messages) {
     const data = value.data;
     if (!data || data.byteLength === 0) continue;
-    const keyframe = hasSps(data);
-    if (!seenKeyframe) {
-      if (!keyframe) continue; // wait for first keyframe
-      seenKeyframe = true;
+    const summary = summarizeNals(data);
+    if (!started) {
+      if (!(summary.hasSps && summary.hasKeyframe)) continue; // wait for first decodable IDR
+      started = true;
     }
-    out.push({ data, ptsNs, keyframe });
+    out.push({ data: stripStartCode(data), ptsNs, keyframe: summary.hasKeyframe });
   }
   return out;
+}
+
+function summarizeNals(data: Uint8Array): H264NalSummary {
+  const summary: H264NalSummary = {
+    hasSps: false,
+    hasPps: false,
+    hasIdr: false,
+    hasKeyframe: false,
+  };
+  let firstType = -1;
+  let previousWasSps = false;
+  forEachNalType(data, (type) => {
+    if (firstType < 0) firstType = type;
+    if (type === NAL_SPS) summary.hasSps = true;
+    else if (type === NAL_PPS) summary.hasPps = true;
+    else if (type === NAL_IDR) summary.hasIdr = true;
+    // Keyframe: access unit starts with SPS and contains an IDR, or is an IDR
+    // directly. Mirrors Python's `any(nal and nal[0] & 31 == 5 ...)` combined
+    // with the SPS requirement at container creation.
+    if (type === NAL_IDR && (firstType === NAL_IDR || firstType === NAL_SPS || previousWasSps)) {
+      summary.hasKeyframe = true;
+    }
+    previousWasSps = type === NAL_SPS;
+  });
+  return summary;
 }
 
 /**

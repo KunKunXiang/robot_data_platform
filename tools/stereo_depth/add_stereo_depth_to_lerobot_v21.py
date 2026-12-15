@@ -28,7 +28,125 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from stereo_depth import StereoDepth
+from ffs_backend import FfsDisparity
+
+
+class RectifiedFfsDepth:
+    """Stereo rectification with configurable alpha + Fast-FoundationStereo metric depth."""
+
+    def __init__(
+        self,
+        calibration_path: Path,
+        width: int,
+        height: int,
+        alpha: float = 0.40,
+        cx_shift: float = 0.0,
+        min_depth_m: float = 0.1,
+        max_depth_m: float = 3.0,
+        ffs_config: dict | None = None,
+        inference_width: int | None = None,
+        inference_height: int | None = None,
+    ):
+        self.calibration = json.loads(calibration_path.read_text(encoding="utf-8"))
+        if self.calibration.get("translation_unit") != "meters":
+            raise ValueError("Calibration must declare translation_unit='meters'")
+        self.output_size = (width, height)
+        self.inference_size = (inference_width or width, inference_height or height)
+        self.alpha = float(alpha)
+        self.cx_shift = float(cx_shift)
+        self.min_depth_m = float(min_depth_m)
+        self.max_depth_m = float(max_depth_m)
+
+        left_info, right_info = self.calibration["left"], self.calibration["right"]
+        rl = np.asarray(left_info["r"], dtype=np.float64).reshape(3, 3)
+        rr = np.asarray(right_info["r"], dtype=np.float64).reshape(3, 3)
+        pl_raw = np.asarray(left_info["p"], dtype=np.float64).reshape(3, 4)
+        pr_raw = np.asarray(right_info["p"], dtype=np.float64).reshape(3, 4)
+        self.baseline_m = float(pl_raw[0, 3] / pl_raw[0, 0] - pr_raw[0, 3] / pr_raw[0, 0])
+        if self.baseline_m <= 0 or self.baseline_m > 2.0:
+            raise ValueError(f"Invalid stereo baseline: {self.baseline_m}")
+
+        rotation_lr = rr.T @ rl
+        translation_lr = rr.T @ np.asarray([-self.baseline_m, 0.0, 0.0])
+
+        def scaled_k(info, tw, th):
+            s = np.diag([tw / float(info["width"]), th / float(info["height"]), 1.0])
+            return s @ np.asarray(info["k"], dtype=np.float64).reshape(3, 3)
+
+        kl_out = scaled_k(left_info, width, height)
+        kr_out = scaled_k(right_info, width, height)
+        dl = np.asarray(left_info["d"], dtype=np.float64)
+        dr = np.asarray(right_info["d"], dtype=np.float64)
+        r1_o, r2_o, p1_o, p2_o, _, _, _ = cv2.stereoRectify(
+            kl_out, dl, kr_out, dr, (width, height),
+            rotation_lr, translation_lr, flags=cv2.CALIB_ZERO_DISPARITY, alpha=self.alpha,
+        )
+        p1_o[0, 2] -= self.cx_shift
+        p2_o[0, 2] -= self.cx_shift
+        self.projections = [p1_o, p2_o]
+        self.maps = [
+            cv2.initUndistortRectifyMap(kl_out, dl, r1_o, p1_o, (width, height), cv2.CV_32FC1),
+            cv2.initUndistortRectifyMap(kr_out, dr, r2_o, p2_o, (width, height), cv2.CV_32FC1),
+        ]
+        self.valid_fov = (
+            (self.maps[0][0] >= 0) & (self.maps[0][0] <= width - 1)
+            & (self.maps[0][1] >= 0) & (self.maps[0][1] <= height - 1)
+        )
+
+        iw, ih = self.inference_size
+        if (iw, ih) == (width, height):
+            self.inference_maps = self.maps
+            self.fx = float(p1_o[0, 0])
+            self.cx_offset = float(p1_o[0, 2] - p2_o[0, 2])
+            self.depth_output_maps = None
+        else:
+            kl_i = scaled_k(left_info, iw, ih)
+            kr_i = scaled_k(right_info, iw, ih)
+            r1_i, r2_i, p1_i, p2_i, _, _, _ = cv2.stereoRectify(
+                kl_i, dl, kr_i, dr, (iw, ih),
+                rotation_lr, translation_lr, flags=cv2.CALIB_ZERO_DISPARITY, alpha=self.alpha,
+            )
+            shift_i = self.cx_shift * (iw / float(width))
+            p1_i[0, 2] -= shift_i
+            p2_i[0, 2] -= shift_i
+            self.inference_maps = [
+                cv2.initUndistortRectifyMap(kl_i, dl, r1_i, p1_i, (iw, ih), cv2.CV_16SC2),
+                cv2.initUndistortRectifyMap(kr_i, dr, r2_i, p2_i, (iw, ih), cv2.CV_16SC2),
+            ]
+            self.fx = float(p1_i[0, 0])
+            self.cx_offset = float(p1_i[0, 2] - p2_i[0, 2])
+            x_low = (np.arange(width, dtype=np.float32) - p1_o[0, 2]) * p1_i[0, 0] / p1_o[0, 0] + p1_i[0, 2]
+            y_low = (np.arange(height, dtype=np.float32) - p1_o[1, 2]) * p1_i[1, 1] / p1_o[1, 1] + p1_i[1, 2]
+            self.depth_output_maps = np.meshgrid(x_low.astype(np.float32), y_low.astype(np.float32))
+
+        self.ffs = FfsDisparity(**(ffs_config or {}))
+        self.algorithm_metadata = dict(self.ffs.metadata)
+
+    def compute(self, left: np.ndarray, right: np.ndarray):
+        rect_l = cv2.remap(left, *self.maps[0], cv2.INTER_LINEAR)
+        rect_r = cv2.remap(right, *self.maps[1], cv2.INTER_LINEAR)
+        if self.depth_output_maps is None:
+            disp = self.ffs.disparity(rect_l, rect_r)
+        else:
+            in_l = cv2.remap(cv2.resize(left, self.inference_size, interpolation=cv2.INTER_AREA), *self.inference_maps[0], cv2.INTER_LINEAR)
+            in_r = cv2.remap(cv2.resize(right, self.inference_size, interpolation=cv2.INTER_AREA), *self.inference_maps[1], cv2.INTER_LINEAR)
+            disp = self.ffs.disparity(in_l, in_r)
+        denom = disp - self.cx_offset
+        depth = np.zeros(disp.shape, dtype=np.float32)
+        valid = np.isfinite(disp) & (disp > 0.1) & (denom > 0)
+        np.divide(self.fx * self.baseline_m, denom, out=depth, where=valid)
+        valid &= np.isfinite(depth) & (depth >= self.min_depth_m) & (depth <= self.max_depth_m)
+        depth[~valid] = 0.0
+        depth_mm = np.rint(depth * 1000.0).astype(np.uint16)
+        if self.depth_output_maps is not None:
+            depth_mm = cv2.remap(depth_mm, *self.depth_output_maps, cv2.INTER_NEAREST,
+                                 borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        depth_mm[~self.valid_fov] = 0
+        return rect_l, rect_r, depth_mm, None
+
+    def close(self):
+        if self.ffs is not None:
+            self.ffs.close()
 
 
 def open_nvenc_writer(output_path: Path, width: int, height: int, fps: int) -> subprocess.Popen:
@@ -101,6 +219,8 @@ def main() -> None:
     parser.add_argument("--left-key", default="observation.images.camera2", help="Left eye video feature key (rectified depth aligns to this camera)")
     parser.add_argument("--right-key", default="observation.images.camera1", help="Right eye video feature key")
     parser.add_argument("--num-episodes", type=int, default=20, help="Number of episodes to convert from index 0")
+    parser.add_argument("--alpha", type=float, default=0.40, help="stereoRectify alpha (0.0=crop, 0.40=1.0x zero-zoom)")
+    parser.add_argument("--cx-shift", type=float, default=0.0, help="Subtract from both P1/P2 cx to pan view right (px at output width)")
     parser.add_argument("--inference-width", type=int, default=640)
     parser.add_argument("--inference-height", type=int, default=360)
     parser.add_argument("--max-disp", type=int, default=192)
@@ -109,6 +229,7 @@ def main() -> None:
     parser.add_argument("--max-depth-m", type=float, default=3.0)
     parser.add_argument("--preview-min-m", type=float, default=0.5)
     parser.add_argument("--preview-max-m", type=float, default=0.9)
+    parser.add_argument("--temporal-filter", action="store_true", help="Apply motion-gated TemporalDepthFilter per episode")
     parser.add_argument("--ffs-python", default="/home/zju/lerobot_ws/stereo_sim/env/ffs/bin/python", help="Python environment with Fast-FoundationStereo (torch + CUDA)")
     parser.add_argument("--ffs-repo", default="/home/zju/lerobot_ws/stereo_sim/models/ffs_repo")
     parser.add_argument("--ffs-checkpoint", default="/home/zju/lerobot_ws/stereo_sim/models/c-fast/model_best_bp2_serialize.pth")
@@ -157,13 +278,14 @@ def main() -> None:
         "max_disp": args.max_disp,
         "tile_height": 0,
     }
-    sd = StereoDepth(
+    sd = RectifiedFfsDepth(
         args.calibration,
         width=width,
         height=height,
+        alpha=args.alpha,
+        cx_shift=args.cx_shift,
         min_depth_m=args.min_depth_m,
         max_depth_m=args.max_depth_m,
-        backend="ffs",
         ffs_config=ffs_cfg,
         inference_width=args.inference_width,
         inference_height=args.inference_height,
@@ -178,6 +300,14 @@ def main() -> None:
     new_episodes_stats = []
     t_all = time.monotonic()
 
+    temporal_filter = None
+    if args.temporal_filter:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bridge"))
+        from temporal_depth import TemporalDepthConfig, TemporalDepthFilter
+        temporal_filter = TemporalDepthFilter(
+            TemporalDepthConfig(alpha=0.20, max_depth_change_mm=120.0, edge_threshold_mm=40.0)
+        )
+
     try:
         for out_ep_idx, ep_meta in enumerate(selected):
             src_ep_idx = int(ep_meta["episode_index"])
@@ -190,6 +320,9 @@ def main() -> None:
             table = pq.read_table(src_parquet)
             if table.num_rows != ep_len:
                 raise ValueError(f"Episode {src_ep_idx} parquet rows {table.num_rows} != length {ep_len}")
+            ep_timestamps = table["timestamp"].to_numpy().astype(np.float64)
+            if temporal_filter is not None:
+                temporal_filter.reset()
 
             left_mp4 = src / f"videos/chunk-{src_chunk:03d}/{args.left_key}/episode_{src_ep_idx:06d}.mp4"
             right_mp4 = src / f"videos/chunk-{src_chunk:03d}/{args.right_key}/episode_{src_ep_idx:06d}.mp4"
@@ -217,6 +350,8 @@ def main() -> None:
                 rgb_r = cv2.cvtColor(bgr_r, cv2.COLOR_BGR2RGB)
 
                 rect_l, rect_r, depth_mm, _ = sd.compute(rgb_l, rgb_r)
+                if temporal_filter is not None:
+                    depth_mm, _ = temporal_filter.update(depth_mm, rect_l, float(ep_timestamps[fidx]))
                 preview_rgb = make_preview_rgb(depth_mm, args.preview_min_m, args.preview_max_m)
 
                 w_l.stdin.write(np.ascontiguousarray(rect_l).tobytes())
@@ -391,6 +526,9 @@ def main() -> None:
         "source": "offline inferred stereo depth via Fast-FoundationStereo",
         "left_projection": sd.projections[0].tolist(),
         "display_range_m": [args.preview_min_m, args.preview_max_m],
+        "rectify_alpha": args.alpha,
+        "rectify_cx_shift": args.cx_shift,
+        "temporal_postprocess": temporal_filter.metadata if temporal_filter is not None else None,
         "source_dataset": str(src),
     }
     (dst / "meta/depth.json").write_text(json.dumps(depth_meta, indent=2) + "\n", encoding="utf-8")
